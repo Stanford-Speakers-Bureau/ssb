@@ -1072,7 +1072,7 @@ function RaffleEventArena({
 
           {/* Bottom Floating Run Raffle Action Bar (Idle State) */}
           {phase === "idle" && eligibleEntries.length > 0 && !isLoading && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 bg-linear-to-t from-zinc-950/90 via-zinc-950/40 to-transparent px-4 pt-12 pb-5">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center bg-linear-to-t from-zinc-950/90 via-zinc-950/40 to-transparent px-4 pt-12 pb-5">
               <div className="pointer-events-auto flex items-center gap-3">
                 <Button
                   variant="primary"
@@ -1083,13 +1083,6 @@ function RaffleEventArena({
                   <span>Run Raffle</span>
                 </Button>
               </div>
-              <p className="text-xs text-zinc-400">
-                Drag or click names to toss them around · Press{" "}
-                <kbd className="rounded bg-white/10 px-1.5 py-0.5 text-[11px] text-zinc-200 ring-1 ring-inset ring-white/10">
-                  Space
-                </kbd>{" "}
-                to draw
-              </p>
             </div>
           )}
         </div>
