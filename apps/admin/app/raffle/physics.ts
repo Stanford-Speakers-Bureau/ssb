@@ -104,6 +104,7 @@ export type PillBody = {
   isWinner: boolean;
   isNewArrival: boolean;
   retiring: boolean;
+  retireScatter: boolean;
   spawnedAt: number;
 };
 
@@ -140,28 +141,49 @@ export type PhysicsMode = "gravity" | "vortex" | "celebrate";
 
 type Vec2 = { x: number; y: number };
 
-type Contact = {
-  bodyA: PillBody | null; // null = static wall/floor
-  bodyB: PillBody;
-  nx: number; // unit normal from A -> B
-  ny: number;
+type ContactPoint = {
   cx: number;
   cy: number;
   penetration: number;
+  rAx: number;
+  rAy: number;
+  rBx: number;
+  rBy: number;
+  normalMass: number;
+  tangentMass: number;
+  restitutionBias: number;
+  normalImpulseSum: number;
+  tangentImpulseSum: number;
 };
 
-const GRAVITY = 1120;
+type ContactManifold = {
+  key: string;
+  bodyA: PillBody | null; // null = static wall/floor/ceiling
+  bodyB: PillBody;
+  nx: number; // unit normal from A -> B
+  ny: number;
+  tx: number; // unit tangent (-ny, nx)
+  ty: number;
+  friction: number;
+  restitution: number;
+  points: ContactPoint[];
+};
+
+type WarmImpulseCache = Map<string, Array<{ jn: number; jt: number }>>;
+
+const GRAVITY = 1080;
 const WALL_PADDING = 10;
 const FLOOR_PADDING = 10;
 const SUBSTEPS = 2;
-const SOLVER_ITERATIONS = 10;
-const POSITION_ITERATIONS = 3;
-const RESTITUTION_VELOCITY_THRESHOLD = 75;
-const POSITION_SLOP = 0.15;
-const POSITION_PERCENT = 0.65;
-const MAX_SPEED = 1150;
-const MAX_OMEGA = 6;
-const MAX_TILT_ANGLE = 0.62; // ~35.5° so stacked names always stay right-side-up and legible
+const SOLVER_ITERATIONS = 12;
+const POSITION_ITERATIONS = 4;
+const RESTITUTION_VELOCITY_THRESHOLD = 95;
+const POSITION_SLOP = 0.25;
+const POSITION_PERCENT = 0.38;
+const MAX_POSITION_CORRECTION = 6;
+const MAX_SPEED = 1100;
+const MAX_OMEGA = 5.5;
+const MAX_TILT_ANGLE = 0.56; // ~32° so stacked names always stay right-side-up and legible
 
 const CONFETTI_COLORS = [
   "#fb7185", // rose
@@ -204,6 +226,17 @@ function getObbCorners(b: PillBody): [Vec2, Vec2, Vec2, Vec2] {
   ];
 }
 
+function getAabbExtents(b: PillBody): { ex: number; ey: number } {
+  const ac = Math.abs(Math.cos(b.angle));
+  const as = Math.abs(Math.sin(b.angle));
+  const hw = b.w * 0.5;
+  const hh = b.h * 0.5;
+  return {
+    ex: ac * hw + as * hh,
+    ey: as * hw + ac * hh,
+  };
+}
+
 function clipSegmentToLine(
   vIn: [Vec2, Vec2],
   normal: Vec2,
@@ -231,8 +264,6 @@ function getIncidentFace(inc: PillBody, refNormal: Vec2): [Vec2, Vec2] {
   const hw = inc.w * 0.5;
   const hh = inc.h * 0.5;
 
-  // Test the 4 outward face normals of the incident box to find the one most
-  // anti-parallel to refNormal (minimum dot product).
   const faces: Array<{ normal: Vec2; v0: Vec2; v1: Vec2 }> = [
     {
       normal: ix,
@@ -292,12 +323,37 @@ function getIncidentFace(inc: PillBody, refNormal: Vec2): [Vec2, Vec2] {
   return [best.v0, best.v1];
 }
 
+function makeContactPoint(
+  cx: number,
+  cy: number,
+  penetration: number,
+): ContactPoint {
+  return {
+    cx,
+    cy,
+    penetration,
+    rAx: 0,
+    rAy: 0,
+    rBx: 0,
+    rBy: 0,
+    normalMass: 0,
+    tangentMass: 0,
+    restitutionBias: 0,
+    normalImpulseSum: 0,
+    tangentImpulseSum: 0,
+  };
+}
+
 /**
  * Exact 2D OBB-vs-OBB SAT + Sutherland-Hodgman face clipping.
- * Returns 0, 1, or 2 contact points with consistent normal from A -> B.
+ * Emits a single ContactManifold per overlapping pair (with 1 or 2 contact points)
+ * so positional correction never double-pushes a flat face contact.
  */
-function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
-  // Fast bounding-circle rejection
+function collideObbPair(
+  a: PillBody,
+  b: PillBody,
+  out: ContactManifold[],
+): void {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const rA = Math.hypot(a.w, a.h) * 0.5;
@@ -357,7 +413,6 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
     ny = -ny;
   }
 
-  // Reference body owns the separating axis; incident body gets clipped
   const ref = bestIsB ? b : a;
   const inc = bestIsB ? a : b;
   const refNormal: Vec2 = bestIsB ? { x: -nx, y: -ny } : { x: nx, y: ny };
@@ -369,10 +424,8 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
 
   const incFace = getIncidentFace(inc, refNormal);
 
-  const sideOffsetPos =
-    ref.x * sideAxis.x + ref.y * sideAxis.y + sideExtent;
-  const sideOffsetNeg =
-    -(ref.x * sideAxis.x + ref.y * sideAxis.y) + sideExtent;
+  const sideOffsetPos = ref.x * sideAxis.x + ref.y * sideAxis.y + sideExtent;
+  const sideOffsetNeg = -(ref.x * sideAxis.x + ref.y * sideAxis.y) + sideExtent;
 
   const clip1 = clipSegmentToLine(incFace, sideAxis, sideOffsetPos);
   const clip2 =
@@ -384,37 +437,37 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
         )
       : clip1;
 
-  const frontOffset =
-    ref.x * refNormal.x + ref.y * refNormal.y + frontExtent;
+  const frontOffset = ref.x * refNormal.x + ref.y * refNormal.y + frontExtent;
 
-  let added = 0;
+  const points: ContactPoint[] = [];
   for (const pt of clip2) {
     const separation = pt.x * refNormal.x + pt.y * refNormal.y - frontOffset;
-    if (separation <= 0.5) {
-      const penetration = Math.max(0.01, -separation);
-      out.push({
-        bodyA: a,
-        bodyB: b,
-        nx,
-        ny,
-        cx: pt.x,
-        cy: pt.y,
-        penetration: Math.min(penetration, minOverlap + 0.5),
-      });
-      added++;
+    if (separation <= 0.1) {
+      const penetration = Math.min(Math.max(0, -separation), minOverlap + 0.5);
+      points.push(makeContactPoint(pt.x, pt.y, penetration));
     }
   }
 
-  // Guarantee overlapping boxes are always separated even on grazing edge cases
-  if (added === 0 && minOverlap > 0) {
+  if (points.length === 0 && minOverlap > 0) {
+    points.push(
+      makeContactPoint((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, minOverlap),
+    );
+  }
+
+  if (points.length > 0) {
+    const idA = a.bodyId;
+    const idB = b.bodyId;
     out.push({
+      key: idA < idB ? `p:${idA}:${idB}` : `p:${idB}:${idA}`,
       bodyA: a,
       bodyB: b,
       nx,
       ny,
-      cx: (a.x + b.x) * 0.5,
-      cy: (a.y + b.y) * 0.5,
-      penetration: minOverlap,
+      tx: -ny,
+      ty: nx,
+      friction: Math.sqrt(a.friction * b.friction),
+      restitution: Math.min(a.restitution, b.restitution),
+      points,
     });
   }
 }
@@ -423,162 +476,259 @@ function collideWithBounds(
   b: PillBody,
   width: number,
   height: number,
-  out: Contact[],
+  includeCeiling: boolean,
+  out: ContactManifold[],
 ): void {
   const corners = getObbCorners(b);
   const floorY = height - FLOOR_PADDING;
   const leftX = WALL_PADDING;
   const rightX = width - WALL_PADDING;
+  const ceilY = WALL_PADDING;
+
+  const floorPts: ContactPoint[] = [];
+  const leftPts: ContactPoint[] = [];
+  const rightPts: ContactPoint[] = [];
+  const ceilPts: ContactPoint[] = [];
 
   for (const c of corners) {
-    if (c.y > floorY) {
-      out.push({
-        bodyA: null,
-        bodyB: b,
-        nx: 0,
-        ny: -1,
-        cx: c.x,
-        cy: floorY,
-        penetration: c.y - floorY,
-      });
+    if (c.y >= floorY - 0.1) {
+      floorPts.push(makeContactPoint(c.x, floorY, Math.max(0, c.y - floorY)));
     }
-    if (c.x < leftX) {
-      out.push({
-        bodyA: null,
-        bodyB: b,
-        nx: 1,
-        ny: 0,
-        cx: leftX,
-        cy: c.y,
-        penetration: leftX - c.x,
-      });
-    } else if (c.x > rightX) {
-      out.push({
-        bodyA: null,
-        bodyB: b,
-        nx: -1,
-        ny: 0,
-        cx: rightX,
-        cy: c.y,
-        penetration: c.x - rightX,
-      });
+    if (c.x <= leftX + 0.1) {
+      leftPts.push(makeContactPoint(leftX, c.y, Math.max(0, leftX - c.x)));
+    } else if (c.x >= rightX - 0.1) {
+      rightPts.push(makeContactPoint(rightX, c.y, Math.max(0, c.x - rightX)));
+    }
+    if (includeCeiling && c.y <= ceilY + 0.1) {
+      ceilPts.push(makeContactPoint(c.x, ceilY, Math.max(0, ceilY - c.y)));
+    }
+  }
+
+  if (floorPts.length > 0) {
+    out.push({
+      key: `f:${b.bodyId}`,
+      bodyA: null,
+      bodyB: b,
+      nx: 0,
+      ny: -1,
+      tx: 1,
+      ty: 0,
+      friction: b.friction,
+      restitution: b.restitution,
+      points: floorPts,
+    });
+  }
+  if (leftPts.length > 0) {
+    out.push({
+      key: `l:${b.bodyId}`,
+      bodyA: null,
+      bodyB: b,
+      nx: 1,
+      ny: 0,
+      tx: 0,
+      ty: 1,
+      friction: b.friction * 0.65,
+      restitution: b.restitution,
+      points: leftPts,
+    });
+  }
+  if (rightPts.length > 0) {
+    out.push({
+      key: `r:${b.bodyId}`,
+      bodyA: null,
+      bodyB: b,
+      nx: -1,
+      ny: 0,
+      tx: 0,
+      ty: -1,
+      friction: b.friction * 0.65,
+      restitution: b.restitution,
+      points: rightPts,
+    });
+  }
+  if (ceilPts.length > 0) {
+    out.push({
+      key: `c:${b.bodyId}`,
+      bodyA: null,
+      bodyB: b,
+      nx: 0,
+      ny: 1,
+      tx: -1,
+      ty: 0,
+      friction: b.friction * 0.5,
+      restitution: b.restitution,
+      points: ceilPts,
+    });
+  }
+}
+
+/**
+ * Precompute effective masses, one-shot restitution bias, and apply Box2D-style
+ * warm-starting impulses from the previous substep so tall stacks settle instantaneously.
+ */
+function prepareManifold(m: ContactManifold, cache: WarmImpulseCache): void {
+  const a = m.bodyA;
+  const b = m.bodyB;
+  const invMassA = a ? a.invMass : 0;
+  const invInertiaA = a ? a.invInertia : 0;
+  const invMassB = b.invMass;
+  const invInertiaB = b.invInertia;
+  const cached = cache.get(m.key);
+
+  for (let i = 0; i < m.points.length; i++) {
+    const pt = m.points[i]!;
+    pt.rAx = a ? pt.cx - a.x : 0;
+    pt.rAy = a ? pt.cy - a.y : 0;
+    pt.rBx = pt.cx - b.x;
+    pt.rBy = pt.cy - b.y;
+
+    const rACrossN = pt.rAx * m.ny - pt.rAy * m.nx;
+    const rBCrossN = pt.rBx * m.ny - pt.rBy * m.nx;
+    const kNormal =
+      invMassA +
+      invMassB +
+      rACrossN * rACrossN * invInertiaA +
+      rBCrossN * rBCrossN * invInertiaB;
+    pt.normalMass = kNormal > 1e-8 ? 1 / kNormal : 0;
+
+    const rACrossT = pt.rAx * m.ty - pt.rAy * m.tx;
+    const rBCrossT = pt.rBx * m.ty - pt.rBy * m.tx;
+    const kTangent =
+      invMassA +
+      invMassB +
+      rACrossT * rACrossT * invInertiaA +
+      rBCrossT * rBCrossT * invInertiaB;
+    pt.tangentMass = kTangent > 1e-8 ? 1 / kTangent : 0;
+
+    // Evaluate approach velocity ONCE so restitution is never re-injected across iterations
+    const vAx = a ? a.vx - a.omega * pt.rAy : 0;
+    const vAy = a ? a.vy + a.omega * pt.rAx : 0;
+    const vBx = b.vx - b.omega * pt.rBy;
+    const vBy = b.vy + b.omega * pt.rBx;
+    const vn = (vBx - vAx) * m.nx + (vBy - vAy) * m.ny;
+
+    pt.restitutionBias =
+      vn < -RESTITUTION_VELOCITY_THRESHOLD ? -m.restitution * vn : 0;
+
+    // Warm-start with 85% of last substep's converged impulse when point count matches
+    const prev = cached && cached.length === m.points.length ? cached[i] : undefined;
+    if (prev && pt.restitutionBias === 0) {
+      const warmJn = prev.jn * 0.85;
+      const warmJt = prev.jt * 0.85;
+      pt.normalImpulseSum = warmJn;
+      pt.tangentImpulseSum = warmJt;
+
+      const impX = warmJn * m.nx + warmJt * m.tx;
+      const impY = warmJn * m.ny + warmJt * m.ty;
+      if (a) {
+        a.vx -= impX * invMassA;
+        a.vy -= impY * invMassA;
+        a.omega -= (pt.rAx * impY - pt.rAy * impX) * invInertiaA;
+      }
+      b.vx += impX * invMassB;
+      b.vy += impY * invMassB;
+      b.omega += (pt.rBx * impY - pt.rBy * impX) * invInertiaB;
+    } else {
+      pt.normalImpulseSum = 0;
+      pt.tangentImpulseSum = 0;
     }
   }
 }
 
-function resolveContactImpulse(c: Contact): void {
-  const a = c.bodyA;
-  const b = c.bodyB;
-
+/**
+ * Box2D-style Sequential Impulse velocity step with accumulated impulse clamping.
+ * Eliminates multi-contact overshoot and bouncing jitter in deep stacks.
+ */
+function solveManifoldVelocity(m: ContactManifold): void {
+  const a = m.bodyA;
+  const b = m.bodyB;
   const invMassA = a ? a.invMass : 0;
   const invInertiaA = a ? a.invInertia : 0;
   const invMassB = b.invMass;
   const invInertiaB = b.invInertia;
 
-  const rAx = a ? c.cx - a.x : 0;
-  const rAy = a ? c.cy - a.y : 0;
-  const rBx = c.cx - b.x;
-  const rBy = c.cy - b.y;
+  for (const pt of m.points) {
+    // 1. Tangent (Coulomb friction) impulse with clamped accumulation
+    const vAx1 = a ? a.vx - a.omega * pt.rAy : 0;
+    const vAy1 = a ? a.vy + a.omega * pt.rAx : 0;
+    const vBx1 = b.vx - b.omega * pt.rBy;
+    const vBy1 = b.vy + b.omega * pt.rBx;
+    const vt = (vBx1 - vAx1) * m.tx + (vBy1 - vAy1) * m.ty;
 
-  const vAx = a ? a.vx - a.omega * rAy : 0;
-  const vAy = a ? a.vy + a.omega * rAx : 0;
-  const vBx = b.vx - b.omega * rBy;
-  const vBy = b.vy + b.omega * rBx;
+    const deltaJt = -vt * pt.tangentMass;
+    const maxFriction = m.friction * pt.normalImpulseSum;
+    const oldTangent = pt.tangentImpulseSum;
+    const newTangent = clamp(oldTangent + deltaJt, -maxFriction, maxFriction);
+    const applyJt = newTangent - oldTangent;
+    pt.tangentImpulseSum = newTangent;
 
-  const rvx = vBx - vAx;
-  const rvy = vBy - vAy;
+    if (applyJt !== 0) {
+      const fImpX = applyJt * m.tx;
+      const fImpY = applyJt * m.ty;
+      if (a) {
+        a.vx -= fImpX * invMassA;
+        a.vy -= fImpY * invMassA;
+        a.omega -= (pt.rAx * fImpY - pt.rAy * fImpX) * invInertiaA;
+      }
+      b.vx += fImpX * invMassB;
+      b.vy += fImpY * invMassB;
+      b.omega += (pt.rBx * fImpY - pt.rBy * fImpX) * invInertiaB;
+    }
 
-  const velAlongNormal = rvx * c.nx + rvy * c.ny;
-  if (velAlongNormal > 0) return;
+    // 2. Normal impulse with accumulated non-negative clamping
+    const vAx2 = a ? a.vx - a.omega * pt.rAy : 0;
+    const vAy2 = a ? a.vy + a.omega * pt.rAx : 0;
+    const vBx2 = b.vx - b.omega * pt.rBy;
+    const vBy2 = b.vy + b.omega * pt.rBx;
+    const vn = (vBx2 - vAx2) * m.nx + (vBy2 - vAy2) * m.ny;
 
-  const e =
-    Math.abs(velAlongNormal) < RESTITUTION_VELOCITY_THRESHOLD
-      ? 0
-      : a
-        ? Math.min(a.restitution, b.restitution)
-        : b.restitution;
+    const deltaJn = (-vn + pt.restitutionBias) * pt.normalMass;
+    const oldNormal = pt.normalImpulseSum;
+    const newNormal = Math.max(0, oldNormal + deltaJn);
+    const applyJn = newNormal - oldNormal;
+    pt.normalImpulseSum = newNormal;
 
-  const rACrossN = rAx * c.ny - rAy * c.nx;
-  const rBCrossN = rBx * c.ny - rBy * c.nx;
-
-  const denom =
-    invMassA +
-    invMassB +
-    rACrossN * rACrossN * invInertiaA +
-    rBCrossN * rBCrossN * invInertiaB;
-
-  if (denom <= 1e-8) return;
-
-  const j = (-(1 + e) * velAlongNormal) / denom;
-  const impX = j * c.nx;
-  const impY = j * c.ny;
-
-  if (a) {
-    a.vx -= impX * invMassA;
-    a.vy -= impY * invMassA;
-    a.omega -= rACrossN * j * invInertiaA;
+    if (applyJn !== 0) {
+      const impX = applyJn * m.nx;
+      const impY = applyJn * m.ny;
+      if (a) {
+        a.vx -= impX * invMassA;
+        a.vy -= impY * invMassA;
+        a.omega -= (pt.rAx * impY - pt.rAy * impX) * invInertiaA;
+      }
+      b.vx += impX * invMassB;
+      b.vy += impY * invMassB;
+      b.omega += (pt.rBx * impY - pt.rBy * impX) * invInertiaB;
+    }
   }
-  b.vx += impX * invMassB;
-  b.vy += impY * invMassB;
-  b.omega += rBCrossN * j * invInertiaB;
-
-  // Coulomb friction impulse along contact tangent
-  const vAx2 = a ? a.vx - a.omega * rAy : 0;
-  const vAy2 = a ? a.vy + a.omega * rAx : 0;
-  const vBx2 = b.vx - b.omega * rBy;
-  const vBy2 = b.vy + b.omega * rBx;
-  const rvx2 = vBx2 - vAx2;
-  const rvy2 = vBy2 - vAy2;
-
-  const vn2 = rvx2 * c.nx + rvy2 * c.ny;
-  let tx = rvx2 - vn2 * c.nx;
-  let ty = rvy2 - vn2 * c.ny;
-  const tLen = Math.hypot(tx, ty);
-  if (tLen <= 1e-6) return;
-  tx /= tLen;
-  ty /= tLen;
-
-  const rACrossT = rAx * ty - rAy * tx;
-  const rBCrossT = rBx * ty - rBy * tx;
-  const tDenom =
-    invMassA +
-    invMassB +
-    rACrossT * rACrossT * invInertiaA +
-    rBCrossT * rBCrossT * invInertiaB;
-
-  if (tDenom <= 1e-8) return;
-
-  const mu = a ? Math.sqrt(a.friction * b.friction) : b.friction;
-  let jt = -(rvx2 * tx + rvy2 * ty) / tDenom;
-  jt = clamp(jt, -j * mu, j * mu);
-
-  const fImpX = jt * tx;
-  const fImpY = jt * ty;
-
-  if (a) {
-    a.vx -= fImpX * invMassA;
-    a.vy -= fImpY * invMassA;
-    a.omega -= rACrossT * jt * invInertiaA;
-  }
-  b.vx += fImpX * invMassB;
-  b.vy += fImpY * invMassB;
-  b.omega += rBCrossT * jt * invInertiaB;
 }
 
-function resolvePositionalCorrection(c: Contact): void {
-  const depth = Math.max(0, c.penetration - POSITION_SLOP);
+/**
+ * Apply ONE positional correction per manifold using the deepest penetration
+ * among its contact points so flat 2-corner contacts never double-push (>100%).
+ */
+function resolveManifoldPosition(m: ContactManifold): void {
+  let maxPen = 0;
+  for (const pt of m.points) {
+    if (pt.penetration > maxPen) {
+      maxPen = pt.penetration;
+    }
+  }
+
+  const depth = Math.max(0, maxPen - POSITION_SLOP);
   if (depth <= 0) return;
 
-  const a = c.bodyA;
-  const b = c.bodyB;
+  const a = m.bodyA;
+  const b = m.bodyB;
   const invMassA = a ? a.invMass : 0;
   const invMassB = b.invMass;
   const invSum = invMassA + invMassB;
   if (invSum <= 1e-8) return;
 
-  const corr = (depth / invSum) * POSITION_PERCENT;
-  const cx = corr * c.nx;
-  const cy = corr * c.ny;
+  const clampedDepth = Math.min(depth * POSITION_PERCENT, MAX_POSITION_CORRECTION);
+  const corr = clampedDepth / invSum;
+  const cx = corr * m.nx;
+  const cy = corr * m.ny;
 
   if (a) {
     a.x -= cx * invMassA;
@@ -595,15 +745,21 @@ export class RafflePhysicsWorld {
   sparks: SparkParticle[] = [];
   confetti: ConfettiParticle[] = [];
   mode: PhysicsMode = "gravity";
+  stageMode = false;
   time = 0;
 
   private nextBodyId = 1;
   private draggedBodyId: number | null = null;
   private dragTarget: Vec2 | null = null;
+  private warmCache: WarmImpulseCache = new Map();
 
   constructor(width: number, height: number) {
     this.width = Math.max(320, width);
     this.height = Math.max(240, height);
+  }
+
+  setStageMode(enabled: boolean): void {
+    this.stageMode = enabled;
   }
 
   resize(width: number, height: number): void {
@@ -614,31 +770,75 @@ export class RafflePhysicsWorld {
     this.width = nextW;
     this.height = nextH;
 
-    // Proportionally reposition existing bodies so they stay inside the arena
     for (const b of this.bodies) {
+      const { ex, ey } = getAabbExtents(b);
       b.x = clamp(
         b.x * scaleX,
-        WALL_PADDING + b.w * 0.5,
-        this.width - WALL_PADDING - b.w * 0.5,
+        WALL_PADDING + ex,
+        Math.max(WALL_PADDING + ex, this.width - WALL_PADDING - ex),
       );
       if (oldHeight > 0) {
         const distFromFloor = oldHeight - b.y;
         b.y = clamp(
           this.height - distFromFloor,
           -b.h,
-          this.height - FLOOR_PADDING - b.h * 0.5,
+          this.height - FLOOR_PADDING - ey,
         );
       }
     }
+
+    // Gently relax any overlaps created by horizontal compression on resize
+    this.relaxPositions(3);
   }
 
   /**
-   * Compute a sensible maximum body cap based on stage area so pills always stay
-   * chunky, legible, and stacked cleanly without crushing on narrow screens.
+   * Compute a generous body cap based on stage area so the stacked pile
+   * naturally fills 50%+ of the screen (especially dramatic in Stage Mode).
    */
   getMaxBodies(): number {
     const area = this.width * this.height;
-    return clamp(Math.floor(area / 11000), 16, 62);
+    const avgPillArea = this.stageMode ? 10500 : 6200;
+    const fillRatio = this.stageMode ? 0.62 : 0.56;
+    const target = Math.floor((area * fillRatio) / avgPillArea);
+    return clamp(target, 24, this.stageMode ? 115 : 85);
+  }
+
+  /**
+   * Pick a sky-drop X coordinate that avoids immediately overlapping any pill
+   * still near the top of the arena.
+   */
+  private findOpenSpawnX(w: number, spawnY: number): number {
+    const margin = WALL_PADDING + w * 0.55;
+    const minX = Math.min(margin, this.width * 0.5);
+    const maxX = Math.max(this.width - margin, this.width * 0.5);
+    if (maxX <= minX) return this.width * 0.5;
+
+    let bestX = minX + Math.random() * (maxX - minX);
+    let bestClearance = -Infinity;
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const candidateX = minX + Math.random() * (maxX - minX);
+      let minClearance = Infinity;
+      for (const b of this.bodies) {
+        if (b.retiring) continue;
+        if (b.y > spawnY + 120) continue;
+        const dx = Math.abs(b.x - candidateX) - (b.w + w) * 0.5;
+        const dy = Math.abs(b.y - spawnY) - (b.h + 44) * 0.5;
+        const clearance = Math.max(dx, dy);
+        if (clearance < minClearance) {
+          minClearance = clearance;
+        }
+      }
+      if (minClearance >= 8) {
+        return candidateX;
+      }
+      if (minClearance > bestClearance) {
+        bestClearance = minClearance;
+        bestX = candidateX;
+      }
+    }
+
+    return bestX;
   }
 
   spawnPill(opts: {
@@ -652,20 +852,23 @@ export class RafflePhysicsWorld {
     y?: number;
     isNewArrival?: boolean;
   }): PillBody {
-    const w = clamp(opts.width, 76, Math.min(280, this.width * 0.42));
-    const h = clamp(opts.height, 34, 46);
+    const maxWidth = this.stageMode
+      ? Math.min(360, this.width * 0.38)
+      : Math.min(280, this.width * 0.42);
+    const w = clamp(opts.width, 84, maxWidth);
+    const h = clamp(opts.height, 34, 62);
     const margin = WALL_PADDING + w * 0.55;
     const minX = Math.min(margin, this.width * 0.5);
     const maxX = Math.max(this.width - margin, this.width * 0.5);
 
+    const y = opts.y ?? -h * 0.9 - Math.random() * 28;
     const x =
       opts.x != null
         ? clamp(opts.x, minX, maxX)
-        : minX + Math.random() * Math.max(1, maxX - minX);
-    const y = opts.y ?? -h * 0.8 - Math.random() * 24;
+        : this.findOpenSpawnX(w, y);
 
     const mass = (w * h) / 1000;
-    const inertia = (mass * (w * w + h * h)) / 12;
+    const inertia = (mass * (w * w + h * h)) / 10;
     const paletteIndex =
       opts.paletteIndex ??
       Math.abs(hashString(opts.entryId)) % PILL_PALETTES.length;
@@ -678,32 +881,38 @@ export class RafflePhysicsWorld {
       paletteIndex,
       x,
       y,
-      vx: (Math.random() - 0.5) * 90,
-      vy: 60 + Math.random() * 80,
-      angle: (Math.random() - 0.5) * 0.35,
-      omega: (Math.random() - 0.5) * 1.4,
+      vx: (Math.random() - 0.5) * 60,
+      vy: 50 + Math.random() * 60,
+      angle: (Math.random() - 0.5) * 0.24,
+      omega: (Math.random() - 0.5) * 0.9,
       w,
       h,
       invMass: 1 / mass,
       invInertia: 1 / inertia,
-      restitution: 0.24,
-      friction: 0.56,
-      scale: 0.72,
+      restitution: 0.16,
+      friction: 0.62,
+      scale: 0.92,
       opacity: 1,
       highlight: opts.isNewArrival ? 1 : 0,
       isWinner: false,
       isNewArrival: Boolean(opts.isNewArrival),
       retiring: false,
+      retireScatter: false,
       spawnedAt: this.time,
     };
 
     this.bodies.push(body);
 
     if (opts.isNewArrival) {
-      this.emitSparks(x, Math.max(18, y + h), PILL_PALETTES[paletteIndex]!.dot, 12);
+      this.emitSparks(
+        x,
+        Math.max(18, y + h),
+        PILL_PALETTES[paletteIndex]!.dot,
+        12,
+      );
     }
 
-    // Recycle oldest settled bottom pill when the pit reaches capacity so new names keep raining!
+    // Recycle oldest settled pill when the pit reaches capacity so new names keep raining
     const activeCount = this.bodies.filter((b) => !b.retiring).length;
     const maxBodies = this.getMaxBodies();
     if (activeCount > maxBodies) {
@@ -723,6 +932,7 @@ export class RafflePhysicsWorld {
     }
     if (candidate) {
       candidate.retiring = true;
+      candidate.retireScatter = false;
     }
   }
 
@@ -730,6 +940,7 @@ export class RafflePhysicsWorld {
     this.bodies = [];
     this.draggedBodyId = null;
     this.dragTarget = null;
+    this.warmCache.clear();
   }
 
   /**
@@ -741,6 +952,7 @@ export class RafflePhysicsWorld {
     this.dragTarget = null;
     for (const b of this.bodies) {
       b.retiring = true;
+      b.retireScatter = true;
     }
   }
 
@@ -750,9 +962,9 @@ export class RafflePhysicsWorld {
   shakePile(strength = 1): void {
     for (const b of this.bodies) {
       if (b.retiring) continue;
-      b.vx += (Math.random() - 0.5) * 420 * strength;
-      b.vy -= (460 + Math.random() * 360) * strength;
-      b.omega += (Math.random() - 0.5) * 7 * strength;
+      b.vx += (Math.random() - 0.5) * 380 * strength;
+      b.vy -= (440 + Math.random() * 320) * strength;
+      b.omega += (Math.random() - 0.5) * 5 * strength;
     }
   }
 
@@ -767,11 +979,11 @@ export class RafflePhysicsWorld {
       const dist = Math.hypot(dx, dy);
       if (dist > radius) continue;
       const factor = 1 - dist / radius;
-      const nx = dist > 1 ? dx / dist : (Math.random() - 0.5);
+      const nx = dist > 1 ? dx / dist : Math.random() - 0.5;
       const ny = dist > 1 ? dy / dist : -1;
       b.vx += nx * power * factor;
       b.vy += (ny - 0.35) * power * factor;
-      b.omega += (Math.random() - 0.5) * 6 * factor;
+      b.omega += (Math.random() - 0.5) * 5 * factor;
     }
   }
 
@@ -820,7 +1032,6 @@ export class RafflePhysicsWorld {
 
   launchConfettiBurst(waves = 1): void {
     const countPerCorner = 42 * waves;
-    // Left cannon
     for (let i = 0; i < countPerCorner; i++) {
       const angle = -Math.PI * 0.44 + (Math.random() - 0.5) * 0.65;
       const speed = 520 + Math.random() * 580;
@@ -833,7 +1044,6 @@ export class RafflePhysicsWorld {
         ),
       );
     }
-    // Right cannon
     for (let i = 0; i < countPerCorner; i++) {
       const angle = -Math.PI * 0.56 + (Math.random() - 0.5) * 0.65;
       const speed = 520 + Math.random() * 580;
@@ -846,7 +1056,6 @@ export class RafflePhysicsWorld {
         ),
       );
     }
-    // Top shower
     for (let i = 0; i < 36 * waves; i++) {
       this.confetti.push(
         this.createConfetti(
@@ -889,11 +1098,9 @@ export class RafflePhysicsWorld {
   // ── Pointer interactivity (grab & fling pills!) ────────────────────────
 
   pointerDown(x: number, y: number): boolean {
-    // Check topmost bodies first
     for (let i = this.bodies.length - 1; i >= 0; i--) {
       const b = this.bodies[i]!;
       if (b.retiring) continue;
-      // Transform point into body local space
       const dx = x - b.x;
       const dy = y - b.y;
       const c = Math.cos(-b.angle);
@@ -907,8 +1114,7 @@ export class RafflePhysicsWorld {
         return true;
       }
     }
-    // Clicked empty arena space: trigger a playful shockwave ripple!
-    this.radialImpulse(x, y, 220, 480);
+    this.radialImpulse(x, y, 220, 460);
     this.emitSparks(x, y, "#fb7185", 8);
     return false;
   }
@@ -925,6 +1131,97 @@ export class RafflePhysicsWorld {
   }
 
   /**
+   * Collect all active collision manifolds using fast AABB broadphase culling.
+   */
+  private detectManifolds(active: PillBody[]): ContactManifold[] {
+    const manifolds: ContactManifold[] = [];
+    const includeCeiling = this.mode === "vortex";
+    const n = active.length;
+
+    // Precompute AABBs for fast broadphase rejection (handles 100+ pills easily)
+    const minX = new Float64Array(n);
+    const maxX = new Float64Array(n);
+    const minY = new Float64Array(n);
+    const maxY = new Float64Array(n);
+
+    for (let i = 0; i < n; i++) {
+      const b = active[i]!;
+      const { ex, ey } = getAabbExtents(b);
+      minX[i] = b.x - ex;
+      maxX[i] = b.x + ex;
+      minY[i] = b.y - ey;
+      maxY[i] = b.y + ey;
+      collideWithBounds(b, this.width, this.height, includeCeiling, manifolds);
+    }
+
+    if (this.mode !== "vortex") {
+      for (let i = 0; i < n; i++) {
+        const a = active[i]!;
+        const aMinX = minX[i]!;
+        const aMaxX = maxX[i]!;
+        const aMinY = minY[i]!;
+        const aMaxY = maxY[i]!;
+        for (let j = i + 1; j < n; j++) {
+          if (
+            aMaxX < minX[j]! ||
+            aMinX > maxX[j]! ||
+            aMaxY < minY[j]! ||
+            aMinY > maxY[j]!
+          ) {
+            continue;
+          }
+          collideObbPair(a, active[j]!, manifolds);
+        }
+      }
+    }
+
+    return manifolds;
+  }
+
+  /**
+   * Hard boundary clamp so no pill corner can ever escape the arena walls or floor.
+   */
+  private clampBodiesToBounds(active: PillBody[]): void {
+    const floorY = this.height - FLOOR_PADDING;
+    const leftX = WALL_PADDING;
+    const rightX = this.width - WALL_PADDING;
+    const ceilY = WALL_PADDING;
+    const includeCeiling = this.mode === "vortex";
+
+    for (const b of active) {
+      const { ex, ey } = getAabbExtents(b);
+      if (b.x - ex < leftX) {
+        b.x = leftX + ex;
+        if (b.vx < 0) b.vx = 0;
+      } else if (b.x + ex > rightX) {
+        b.x = rightX - ex;
+        if (b.vx > 0) b.vx = 0;
+      }
+      if (b.y + ey > floorY) {
+        b.y = floorY - ey;
+        if (b.vy > 0) b.vy = 0;
+      }
+      if (includeCeiling && b.y - ey < ceilY) {
+        b.y = ceilY + ey;
+        if (b.vy < 0) b.vy = 0;
+      }
+    }
+  }
+
+  private relaxPositions(iterations: number): void {
+    const active = this.bodies.filter((b) => !b.retiring);
+    if (active.length === 0) return;
+
+    for (let iter = 0; iter < iterations; iter++) {
+      const manifolds = this.detectManifolds(active);
+      for (let i = 0; i < manifolds.length; i++) {
+        resolveManifoldPosition(manifolds[i]!);
+      }
+    }
+    this.clampBodiesToBounds(active);
+  }
+
+  /**
    * Advance the simulation by one fixed step `dt` (seconds, typically 1/60).
    */
   step(dt: number): void {
@@ -936,7 +1233,6 @@ export class RafflePhysicsWorld {
       this.stepSubstep(subDt);
     }
 
-    // Update sparks
     for (const s of this.sparks) {
       s.life += safeDt;
       s.vy += 320 * safeDt;
@@ -949,11 +1245,9 @@ export class RafflePhysicsWorld {
       this.sparks = this.sparks.filter((s) => s.life < s.maxLife);
     }
 
-    // Update confetti particles
     for (const p of this.confetti) {
       p.life += safeDt;
       p.vy += 390 * safeDt;
-      // Air drag + gentle flutter
       p.vx *= 0.985;
       p.vy *= 0.99;
       p.vx += Math.sin(p.tilt) * 18 * safeDt;
@@ -972,32 +1266,40 @@ export class RafflePhysicsWorld {
   private stepSubstep(subDt: number): void {
     const cx = this.width * 0.5;
     const cy = this.height * 0.5;
-    const orbitRadius = Math.min(this.width, this.height) * 0.34;
+    const orbitRadius = Math.min(this.width, this.height) * 0.4;
 
-    // 1. Apply forces & integrate velocities
+    // 1. Apply forces to velocities ONLY (integrate positions AFTER velocity solver)
     for (const b of this.bodies) {
-      b.scale += (1 - b.scale) * Math.min(1, subDt * 12);
+      b.scale += (1 - b.scale) * Math.min(1, subDt * 16);
       if (!b.isWinner) {
         b.highlight = Math.max(0, b.highlight - subDt * 1.9);
       }
 
       if (b.retiring) {
-        b.opacity -= subDt * 3.2;
-        b.scale = Math.max(0.4, b.scale - subDt * 0.7);
-        b.x += b.vx * subDt;
-        b.y += b.vy * subDt;
-        b.vy += GRAVITY * 0.45 * subDt;
+        b.opacity -= subDt * 3.4;
+        b.scale = Math.max(0.45, b.scale - subDt * 0.75);
+        if (b.retireScatter) {
+          b.x += b.vx * subDt;
+          b.y += b.vy * subDt;
+          b.vy += GRAVITY * 0.25 * subDt;
+        } else {
+          // Capacity-recycled pills gently dissolve in place without clipping through the floor
+          b.vx *= 0.85;
+          b.vy *= 0.85;
+          b.x += b.vx * subDt;
+          b.y += b.vy * subDt;
+        }
         continue;
       }
 
       if (this.draggedBodyId === b.bodyId && this.dragTarget) {
         const dx = this.dragTarget.x - b.x;
         const dy = this.dragTarget.y - b.y;
-        b.vx = clamp(dx * 16, -MAX_SPEED, MAX_SPEED);
-        b.vy = clamp(dy * 16, -MAX_SPEED, MAX_SPEED);
-        b.omega *= 0.85;
+        b.vx = clamp(dx * 15, -MAX_SPEED, MAX_SPEED);
+        b.vy = clamp(dy * 15, -MAX_SPEED, MAX_SPEED);
+        b.omega *= 0.82;
       } else if (this.mode === "vortex") {
-        // Smooth swirling ring around center stage — leaves center spotlight clear!
+        // Wide swirling ring around the outer perimeter while the slot machine runs center stage
         const dx = b.x - cx;
         const dy = b.y - cy;
         const dist = Math.max(12, Math.hypot(dx, dy));
@@ -1007,8 +1309,8 @@ export class RafflePhysicsWorld {
         const tangentX = -ny;
         const tangentY = nx;
 
-        const swirlStrength = 760;
-        const springStrength = 6.5;
+        const swirlStrength = 720;
+        const springStrength = 6.0;
 
         b.vx +=
           (tangentX * swirlStrength + nx * radialError * springStrength) * subDt;
@@ -1016,35 +1318,22 @@ export class RafflePhysicsWorld {
           (tangentY * swirlStrength + ny * radialError * springStrength) * subDt;
         b.vx *= 0.98;
         b.vy *= 0.98;
-        // Gently level rotation during vortex
-        b.omega += (-b.angle * 3.5 - b.omega * 2.5) * subDt;
+        b.omega += (-b.angle * 3.5 - b.omega * 2.8) * subDt;
       } else {
         b.vy += GRAVITY * subDt;
-        b.vx *= 0.998;
+        b.vx *= 0.996;
         b.vy *= 0.999;
-        b.omega *= 0.96;
-        // Gentle self-righting torque so names never flip upside down
-        if (Math.abs(b.angle) > MAX_TILT_ANGLE * 0.7) {
-          b.omega -= b.angle * 4.5 * subDt;
+        b.omega *= 0.94;
+
+        // Smooth self-righting spring so pills stay legible without sudden teleport snaps
+        if (Math.abs(b.angle) > MAX_TILT_ANGLE * 0.6) {
+          b.omega -= b.angle * 5.5 * subDt;
         }
       }
 
       b.vx = clamp(b.vx, -MAX_SPEED, MAX_SPEED);
       b.vy = clamp(b.vy, -MAX_SPEED, MAX_SPEED);
       b.omega = clamp(b.omega, -MAX_OMEGA, MAX_OMEGA);
-
-      b.x += b.vx * subDt;
-      b.y += b.vy * subDt;
-      b.angle += b.omega * subDt;
-
-      // Hard clamp tilt so every pill stays right-side-up and legible
-      if (b.angle > MAX_TILT_ANGLE) {
-        b.angle = MAX_TILT_ANGLE;
-        if (b.omega > 0) b.omega *= -0.2;
-      } else if (b.angle < -MAX_TILT_ANGLE) {
-        b.angle = -MAX_TILT_ANGLE;
-        if (b.omega < 0) b.omega *= -0.2;
-      }
     }
 
     // Prune fully faded retired bodies
@@ -1054,56 +1343,73 @@ export class RafflePhysicsWorld {
       );
     }
 
-    // 2. Broadphase + Narrowphase collision detection
-    const contacts: Contact[] = [];
     const active = this.bodies.filter((b) => !b.retiring);
+    if (active.length === 0) return;
 
-    for (let i = 0; i < active.length; i++) {
-      const a = active[i]!;
-      collideWithBounds(a, this.width, this.height, contacts);
-      // Skip inter-pill collisions while orbiting in vortex so pills glide smoothly
-      if (this.mode !== "vortex") {
-        for (let j = i + 1; j < active.length; j++) {
-          collideObbPair(a, active[j]!, contacts);
-        }
-      }
+    // 2. Detect contact manifolds, sort bottom-to-top (floor first), & warm-start SI solver
+    const manifolds = this.detectManifolds(active);
+    manifolds.sort((m1, m2) => {
+      const y1 = m1.bodyA ? Math.max(m1.bodyA.y, m1.bodyB.y) : m1.bodyB.y + 1000;
+      const y2 = m2.bodyA ? Math.max(m2.bodyA.y, m2.bodyB.y) : m2.bodyB.y + 1000;
+      return y2 - y1;
+    });
+
+    for (let i = 0; i < manifolds.length; i++) {
+      prepareManifold(manifolds[i]!, this.warmCache);
     }
-
-    // 3. Iterative impulse resolution
     for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
-      for (let i = 0; i < contacts.length; i++) {
-        resolveContactImpulse(contacts[i]!);
+      for (let i = 0; i < manifolds.length; i++) {
+        solveManifoldVelocity(manifolds[i]!);
       }
     }
 
-    // 4. Multi-pass positional stabilization for crisp zero-overlap stacks
-    for (let p = 0; p < POSITION_ITERATIONS; p++) {
-      const posContacts: Contact[] = p === 0 ? contacts : [];
-      if (p > 0) {
-        for (let i = 0; i < active.length; i++) {
-          const a = active[i]!;
-          collideWithBounds(a, this.width, this.height, posContacts);
-          if (this.mode !== "vortex") {
-            for (let j = i + 1; j < active.length; j++) {
-              collideObbPair(a, active[j]!, posContacts);
-            }
-          }
-        }
-      }
-      for (let i = 0; i < posContacts.length; i++) {
-        resolvePositionalCorrection(posContacts[i]!);
+    // Store converged impulses for next substep's warm-starting
+    const nextCache: WarmImpulseCache = new Map();
+    for (let i = 0; i < manifolds.length; i++) {
+      const m = manifolds[i]!;
+      nextCache.set(
+        m.key,
+        m.points.map((pt) => ({
+          jn: pt.normalImpulseSum,
+          jt: pt.tangentImpulseSum,
+        })),
+      );
+    }
+    this.warmCache = nextCache;
+
+    // 3. Integrate positions & angles from the resolved, collision-free velocities
+    for (const b of active) {
+      b.x += b.vx * subDt;
+      b.y += b.vy * subDt;
+      b.angle += b.omega * subDt;
+
+      // Soft tilt ceiling: zero outward omega instead of bouncing back into neighbors
+      if (b.angle > MAX_TILT_ANGLE) {
+        b.angle = MAX_TILT_ANGLE;
+        if (b.omega > 0) b.omega = 0;
+      } else if (b.angle < -MAX_TILT_ANGLE) {
+        b.angle = -MAX_TILT_ANGLE;
+        if (b.omega < 0) b.omega = 0;
       }
     }
 
-    // Gentle resting-stack sleep damping
+    // 4. Non-overcorrecting positional stabilization (one push per manifold per pass)
+    this.relaxPositions(POSITION_ITERATIONS);
+
+    // 5. Calm resting-stack sleep damping (evaluated AFTER collision impulses zero gravity)
     if (this.mode !== "vortex") {
       for (const b of active) {
         if (b.bodyId === this.draggedBodyId) continue;
         const speedSq = b.vx * b.vx + b.vy * b.vy;
-        if (speedSq < 42 && Math.abs(b.omega) < 0.14) {
-          b.vx *= 0.68;
-          b.vy *= 0.68;
-          b.omega *= 0.6;
+        if (speedSq < 36 && Math.abs(b.omega) < 0.18) {
+          b.vx *= 0.6;
+          b.vy *= 0.6;
+          b.omega *= 0.55;
+          if (speedSq < 4 && Math.abs(b.omega) < 0.04) {
+            b.vx = 0;
+            b.vy = 0;
+            b.omega = 0;
+          }
         }
       }
     }

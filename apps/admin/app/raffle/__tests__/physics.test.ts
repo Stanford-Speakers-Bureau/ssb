@@ -168,4 +168,74 @@ describe("RafflePhysicsWorld", () => {
       }
     }
   });
+
+  test("settles a deep multi-pill pile with zero NaNs, zero wall escapes, and calm resting velocity", () => {
+    const world = new RafflePhysicsWorld(900, 620);
+    for (let i = 0; i < 45; i++) {
+      world.spawnPill({
+        entryId: `pile-${i}`,
+        label: `Attendee ${i}`,
+        ticketType: i % 5 === 0 ? "VIP" : "STANDARD",
+        width: 115 + (i % 4) * 18,
+        height: 42,
+        y: -48 - Math.floor(i / 4) * 60,
+      });
+    }
+
+    // Simulate 5 seconds so the entire pile falls, collides, and settles
+    for (let i = 0; i < 300; i++) {
+      world.step(1 / 60);
+    }
+
+    for (const b of world.bodies) {
+      expect(Number.isFinite(b.x)).toBe(true);
+      expect(Number.isFinite(b.y)).toBe(true);
+      expect(Number.isFinite(b.vx)).toBe(true);
+      expect(Number.isFinite(b.vy)).toBe(true);
+      expect(Number.isFinite(b.angle)).toBe(true);
+      expect(b.x).toBeGreaterThanOrEqual(10);
+      expect(b.x).toBeLessThanOrEqual(890);
+      expect(b.y).toBeLessThanOrEqual(610);
+    }
+
+    // Measure jitter over another 30 frames: average speed of settled stack should stay very low
+    for (let i = 0; i < 30; i++) {
+      world.step(1 / 60);
+    }
+    const active = world.bodies.filter((b) => !b.retiring);
+    const avgSpeed =
+      active.reduce((sum, b) => sum + Math.hypot(b.vx, b.vy), 0) /
+      Math.max(1, active.length);
+    expect(avgSpeed).toBeLessThan(25);
+  });
+
+  test("scales capacity in stage mode so pills fill 50%+ of a large screen and resize cleanly", () => {
+    const world = new RafflePhysicsWorld(1920, 1080);
+    world.setStageMode(true);
+    const cap = world.getMaxBodies();
+    // 1920x1080 = 2,073,600 px^2; with ~10,500 px^2 stage pills, 50%+ fill needs >= 95 pills
+    expect(cap).toBeGreaterThanOrEqual(95);
+
+    for (let i = 0; i < 40; i++) {
+      world.spawnPill({
+        entryId: `stage-${i}`,
+        label: `Stage Guest ${i}`,
+        ticketType: "STANDARD",
+        width: 190,
+        height: 52,
+      });
+    }
+    for (let i = 0; i < 120; i++) {
+      world.step(1 / 60);
+    }
+
+    // Shrink viewport dramatically and confirm every pill remains cleanly inside bounds
+    world.setStageMode(false);
+    world.resize(720, 560);
+    for (const b of world.bodies) {
+      expect(b.x).toBeGreaterThanOrEqual(10);
+      expect(b.x).toBeLessThanOrEqual(710);
+      expect(b.y).toBeLessThanOrEqual(550);
+    }
+  });
 });

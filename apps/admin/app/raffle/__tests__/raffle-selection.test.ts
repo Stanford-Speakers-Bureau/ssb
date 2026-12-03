@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildHypeSequence,
+  buildSlotReel,
+  evaluateSlotReelPosition,
   formatDisplayName,
   getEligibleEntries,
   maskEmail,
@@ -146,5 +148,66 @@ describe("buildHypeSequence", () => {
     const steps = buildHypeSequence([solo], solo, { totalSteps: 10 });
     expect(steps).toHaveLength(10);
     expect(steps[steps.length - 1]!.entry.id).toBe(solo.id);
+  });
+});
+
+describe("buildSlotReel & evaluateSlotReelPosition", () => {
+  test("places the pre-selected winner at winnerIndex with populated buffers and no adjacent duplicates", () => {
+    const winner = SAMPLE_ENTRIES[2]!;
+    let seed = 99;
+    const deterministicRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed;
+    };
+
+    const reel = buildSlotReel(SAMPLE_ENTRIES, winner, {
+      spinRows: 64,
+      bufferBefore: 5,
+      bufferAfter: 6,
+      randomUint32: deterministicRand,
+    });
+
+    expect(reel.startIndex).toBe(5);
+    expect(reel.winnerIndex).toBe(69);
+    expect(reel.items).toHaveLength(76);
+    expect(reel.items[reel.winnerIndex]!.id).toBe(winner.id);
+
+    // Avoid consecutive duplicate names across the entire reel strip
+    for (let i = 1; i < reel.items.length; i++) {
+      expect(reel.items[i]!.id).not.toBe(reel.items[i - 1]!.id);
+    }
+
+    // Immediate neighbors around winnerIndex should not flash the winner prematurely
+    for (let offset = -3; offset <= 3; offset++) {
+      if (offset === 0) continue;
+      expect(reel.items[reel.winnerIndex + offset]!.id).not.toBe(winner.id);
+    }
+  });
+
+  test("handles single-entry pools without crashing", () => {
+    const solo = SAMPLE_ENTRIES[0]!;
+    const reel = buildSlotReel([solo], solo, { spinRows: 16 });
+    expect(reel.items[reel.winnerIndex]!.id).toBe(solo.id);
+    expect(reel.items.length).toBeGreaterThan(reel.winnerIndex);
+  });
+
+  test("evaluates a smooth slot motion profile from startIndex to exact winnerIndex", () => {
+    const start = 5;
+    const target = 83;
+    expect(evaluateSlotReelPosition(0, start, target)).toBe(start);
+    expect(evaluateSlotReelPosition(1, start, target)).toBe(target);
+
+    // Mid-spin is well underway and decelerating toward target
+    const atQuarter = evaluateSlotReelPosition(0.25, start, target);
+    const atHalf = evaluateSlotReelPosition(0.5, start, target);
+    const atThreeQuarters = evaluateSlotReelPosition(0.75, start, target);
+    expect(atQuarter).toBeGreaterThan(start + 25);
+    expect(atHalf).toBeGreaterThan(atQuarter);
+    expect(atThreeQuarters).toBeGreaterThan(atHalf);
+
+    // Slight mechanical overshoot just before final detent settle
+    const atOvershoot = evaluateSlotReelPosition(0.95, start, target);
+    expect(atOvershoot).toBeGreaterThan(target);
+    expect(atOvershoot).toBeLessThan(target + 0.25);
   });
 });

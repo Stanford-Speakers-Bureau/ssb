@@ -107,6 +107,35 @@ export class RaffleSoundEngine {
     osc.stop(now + 0.07);
   }
 
+  /** Crisp golden detent chime right as the slot reel locks onto the winning name. */
+  playLockIn(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const tones = [
+      { freq: 659.25, delay: 0, dur: 0.28, vol: 0.11 },
+      { freq: 987.77, delay: 0.045, dur: 0.38, vol: 0.12 },
+    ];
+
+    for (const tone of tones) {
+      const start = now + tone.delay;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(tone.freq, start);
+
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(tone.vol, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + tone.dur);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + tone.dur + 0.02);
+    }
+  }
+
   /** Bright, warm celebratory fanfare arpeggio when the winner lands! */
   playFanfare(): void {
     const ctx = this.getContext();

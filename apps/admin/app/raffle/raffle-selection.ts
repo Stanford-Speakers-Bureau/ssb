@@ -193,3 +193,103 @@ export function buildHypeSequence(
 
   return steps;
 }
+
+export type SlotReel = {
+  items: RaffleEntry[];
+  /** Starting reel row index (centered in payline at t = 0). */
+  startIndex: number;
+  /** Final winning row index (centered in payline when reel stops). */
+  winnerIndex: number;
+};
+
+/**
+ * Build a long continuous vertical slot-machine reel strip that spins through
+ * dozens of checked-in attendees and lands cleanly on the pre-selected winner,
+ * with populated buffer rows both above the start and below the landing slot.
+ */
+export function buildSlotReel(
+  pool: readonly RaffleEntry[],
+  winner: RaffleEntry,
+  options?: {
+    spinRows?: number;
+    bufferBefore?: number;
+    bufferAfter?: number;
+    randomUint32?: () => number;
+  },
+): SlotReel {
+  const spinRows = Math.max(12, options?.spinRows ?? 76);
+  const bufferBefore = Math.max(3, options?.bufferBefore ?? 5);
+  const bufferAfter = Math.max(3, options?.bufferAfter ?? 6);
+  const rand = options?.randomUint32;
+
+  const winnerIndex = bufferBefore + spinRows;
+  const totalLength = winnerIndex + 1 + bufferAfter;
+  const nonWinners = pool.filter((item) => item.id !== winner.id);
+
+  const items: RaffleEntry[] = [];
+  let prevId: string | null = null;
+
+  for (let i = 0; i < totalLength; i++) {
+    let chosen: RaffleEntry;
+    if (i === winnerIndex || nonWinners.length === 0) {
+      chosen = winner;
+    } else {
+      // Keep the immediate neighborhood around the winning slot free of premature
+      // winner flashes so the landing feels unmistakable and suspenseful.
+      const nearWinner = Math.abs(i - winnerIndex) <= 3;
+      const basePool = nearWinner ? nonWinners : pool;
+      const noRepeat = basePool.filter((e) => e.id !== prevId);
+      const source = noRepeat.length > 0 ? noRepeat : basePool;
+      chosen = source[pickRandomIndex(source.length, rand)]!;
+    }
+    prevId = chosen.id;
+    items.push(chosen);
+  }
+
+  return {
+    items,
+    startIndex: bufferBefore,
+    winnerIndex,
+  };
+}
+
+/**
+ * C1-continuous slot-drum motion profile: brisk launch -> blazing cruise ->
+ * agonizing deceleration -> subtle mechanical detent overshoot & settle onto `winnerIndex`.
+ */
+export function evaluateSlotReelPosition(
+  u: number,
+  startIndex: number,
+  winnerIndex: number,
+): number {
+  const clamped = u <= 0 ? 0 : u >= 1 ? 1 : u;
+  const span = winnerIndex - startIndex;
+  if (span <= 0) return winnerIndex;
+
+  const overshoot = 0.16;
+  const peakSpan = span + overshoot;
+  const accelEnd = 0.07;
+  const decelEnd = 0.945;
+  const power = 2.6;
+
+  // Solve for C1 velocity continuity at accelEnd:
+  // 2*c / accelEnd = (1 - c) * power / (decelEnd - accelEnd)
+  const k = (power * accelEnd) / (2 * (decelEnd - accelEnd));
+  const c = k / (1 + k);
+
+  if (clamped < accelEnd) {
+    const t = clamped / accelEnd;
+    return startIndex + peakSpan * c * t * t;
+  }
+
+  if (clamped < decelEnd) {
+    const t = (clamped - accelEnd) / (decelEnd - accelEnd);
+    const eased = 1 - (1 - c) * Math.pow(1 - t, power);
+    return startIndex + peakSpan * eased;
+  }
+
+  // Smooth detent settle from winnerIndex + overshoot back to exact winnerIndex
+  const settleT = (clamped - decelEnd) / (1 - decelEnd);
+  const settleFactor = 0.5 * (1 + Math.cos(Math.PI * settleT));
+  return winnerIndex + overshoot * settleFactor;
+}

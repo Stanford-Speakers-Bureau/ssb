@@ -11,7 +11,6 @@ import {
   ArrowPathIcon,
   ArrowsPointingInIcon,
   ArrowsPointingOutIcon,
-  BoltIcon,
   CheckIcon,
   ClipboardDocumentIcon,
   SparklesIcon,
@@ -34,13 +33,14 @@ import {
   StatusPill,
   Toggle,
   Well,
-  type SemanticColor,
 } from "@/app/components/ui";
 import {
-  buildHypeSequence,
+  buildSlotReel,
   getEligibleEntries,
   pickRandomEntry,
+  type SlotReel,
 } from "./raffle-selection";
+import { RaffleSlotMachine } from "./RaffleSlotMachine";
 import { RaffleStage, type RaffleStageHandle } from "./RaffleStage";
 import { RaffleSoundEngine } from "./sound";
 import type {
@@ -65,13 +65,6 @@ const TICKET_TYPE_LABELS: Record<TicketTypeKey, string> = {
   STANDBY: "Standby",
 };
 
-const TICKET_TYPE_COLORS: Record<TicketTypeKey, SemanticColor> = {
-  STANDARD: "sky",
-  VIP: "amber",
-  EXTERNAL: "violet",
-  STANDBY: "emerald",
-};
-
 const POLL_INTERVAL_MS = 10_000;
 
 function winnersStorageKey(eventId: string): string {
@@ -93,10 +86,23 @@ function loadStoredWinners(eventId: string): RaffleWinner[] {
 function saveStoredWinners(eventId: string, winners: RaffleWinner[]): void {
   if (typeof window === "undefined" || !eventId) return;
   try {
-    window.sessionStorage.setItem(
-      winnersStorageKey(eventId),
-      JSON.stringify(winners),
-    );
+    if (winners.length === 0) {
+      window.sessionStorage.removeItem(winnersStorageKey(eventId));
+    } else {
+      window.sessionStorage.setItem(
+        winnersStorageKey(eventId),
+        JSON.stringify(winners),
+      );
+    }
+  } catch {
+    // Ignore storage quota / privacy-mode errors
+  }
+}
+
+function clearStoredWinners(eventId: string): void {
+  if (typeof window === "undefined" || !eventId) return;
+  try {
+    window.sessionStorage.removeItem(winnersStorageKey(eventId));
   } catch {
     // Ignore storage quota / privacy-mode errors
   }
@@ -112,14 +118,13 @@ function formatDrawnTime(iso: string): string {
   });
 }
 
-type HypeTickerState = {
-  stageLabel: string;
-  current: RaffleEntry | null;
-  prev: RaffleEntry | null;
-  next: RaffleEntry | null;
-  stepIndex: number;
-  progress: number;
-  locking: boolean;
+type ActiveSlotDraw = {
+  id: number;
+  reel: SlotReel;
+  winner: RaffleEntry;
+  round: number;
+  prize: string | null;
+  poolCount: number;
 };
 
 export default function RaffleClient() {
@@ -168,15 +173,8 @@ function RaffleEventArena({
     loadStoredWinners(eventId),
   );
   const [activeWinner, setActiveWinner] = useState<RaffleWinner | null>(null);
-  const [hypeTicker, setHypeTicker] = useState<HypeTickerState>({
-    stageLabel: "Shuffling checked-in attendees…",
-    current: null,
-    prev: null,
-    next: null,
-    stepIndex: 0,
-    progress: 0,
-    locking: false,
-  });
+  const [activeDraw, setActiveDraw] = useState<ActiveSlotDraw | null>(null);
+  const [hypeProgress, setHypeProgress] = useState<number>(0);
 
   // Settings
   const [prizeLabel, setPrizeLabel] = useState("");
@@ -202,6 +200,7 @@ function RaffleEventArena({
   const soundRef = useRef<RaffleSoundEngine | null>(null);
   const drawTimeoutsRef = useRef<number[]>([]);
   const bannerTimeoutRef = useRef<number | null>(null);
+  const drawCounterRef = useRef<number>(0);
 
   // Detect prefers-reduced-motion
   useEffect(() => {
@@ -319,7 +318,7 @@ function RaffleEventArena({
     [],
   );
 
-  // Initial load on mount (isLoading starts true; state only updates asynchronously)
+  // Initial load on mount
   useEffect(() => {
     const controller = new AbortController();
     void fetchRaffleData(eventId, { initial: true, signal: controller.signal });
@@ -363,143 +362,95 @@ function RaffleEventArena({
     [allEntries, excludedIds, allowedTypes],
   );
 
-  // Run the raffle draw!
-  const handleRunRaffle = useCallback(
-    (extraExcludeId?: string) => {
-      if (phase === "hype") return;
+  // Launch the slot-machine raffle draw
+  const handleRunRaffle = useCallback(() => {
+    if (phase === "hype") return;
 
-      const drawExcluded = new Set(excludedIds);
-      if (extraExcludeId) {
-        drawExcluded.add(extraExcludeId);
-      }
-      const pool = getEligibleEntries(allEntries, drawExcluded, allowedTypes);
+    const pool = getEligibleEntries(allEntries, excludedIds, allowedTypes);
 
-      if (pool.length === 0) {
-        setError(
-          "No eligible checked-in attendees left to draw from. Reset winners or adjust ticket filters.",
-        );
-        return;
-      }
+    if (pool.length === 0) {
+      setError(
+        "No eligible checked-in attendees left to draw from. Reset winners or adjust ticket filters.",
+      );
+      return;
+    }
 
-      clearDrawTimeouts();
-      setError(null);
-      setActiveWinner(null);
-      setPhase("hype");
-      soundRef.current?.playVortexStart();
+    const chosenWinner = pickRandomEntry(pool);
+    if (!chosenWinner) return;
 
-      const chosenWinner = pickRandomEntry(pool);
-      if (!chosenWinner) {
-        setPhase("idle");
-        return;
-      }
+    clearDrawTimeouts();
+    setError(null);
+    setActiveWinner(null);
+    setHypeProgress(0);
 
-      const roundNumber = winners.length + 1;
-      const trimmedPrize = prizeLabel.trim() || null;
+    const reel = buildSlotReel(pool, chosenWinner, {
+      spinRows: reducedMotion ? 16 : 78,
+    });
 
-      // Act 1: Brief vortex swirl charge-up (~850ms, or 200ms in reduced motion)
-      const chargeMs = reducedMotion ? 200 : 850;
-      const tickerDurationMs = reducedMotion ? 1600 : 4100;
-      const tickerSteps = reducedMotion ? 10 : 34;
+    drawCounterRef.current += 1;
+    setActiveDraw({
+      id: drawCounterRef.current,
+      reel,
+      winner: chosenWinner,
+      round: winners.length + 1,
+      prize: prizeLabel.trim() || null,
+      poolCount: pool.length,
+    });
+    setPhase("hype");
+    soundRef.current?.playVortexStart();
+  }, [
+    phase,
+    allEntries,
+    excludedIds,
+    allowedTypes,
+    clearDrawTimeouts,
+    reducedMotion,
+    winners.length,
+    prizeLabel,
+  ]);
 
-      setHypeTicker({
-        stageLabel: `Swirling ${pool.length.toLocaleString()} checked-in ${
-          pool.length === 1 ? "attendee" : "attendees"
-        }…`,
-        current: null,
-        prev: null,
-        next: null,
-        stepIndex: 0,
-        progress: 0,
-        locking: false,
-      });
+  const handleSlotTick = useCallback((entry: RaffleEntry, progress: number) => {
+    setHypeProgress(progress);
+    stageRef.current?.highlightEntry(entry.id);
+    soundRef.current?.playTick(progress);
+  }, []);
 
-      const sequence = buildHypeSequence(pool, chosenWinner, {
-        totalSteps: tickerSteps,
-        durationMs: tickerDurationMs,
-      });
+  const handleSlotLockIn = useCallback((winner: RaffleEntry) => {
+    setHypeProgress(1);
+    stageRef.current?.highlightEntry(winner.id);
+    soundRef.current?.playLockIn();
+  }, []);
 
-      // Act 2: Schedule each decelerating hype slot tick
-      sequence.forEach((step, idx) => {
-        const timerId = window.setTimeout(() => {
-          const prevEntry = idx > 0 ? sequence[idx - 1]!.entry : null;
-          const nextEntry =
-            idx < sequence.length - 1 ? sequence[idx + 1]!.entry : null;
+  const handleSlotComplete = useCallback(() => {
+    if (!activeDraw) return;
+    const winnerRecord: RaffleWinner = {
+      id: `${activeDraw.winner.id}-${Date.now()}`,
+      entry: activeDraw.winner,
+      drawnAt: new Date().toISOString(),
+      round: activeDraw.round,
+      prize: activeDraw.prize,
+      status: "won",
+    };
 
-          setHypeTicker({
-            stageLabel:
-              step.progress > 0.85
-                ? "Almost there…"
-                : step.progress > 0.55
-                  ? "Slowing down…"
-                  : "Who’s it gonna be?!",
-            current: step.entry,
-            prev: prevEntry,
-            next: nextEntry,
-            stepIndex: idx + 1,
-            progress: step.progress,
-            locking: step.isFinal,
-          });
+    setActiveDraw(null);
+    setActiveWinner(winnerRecord);
+    setWinners((prev) => [winnerRecord, ...prev]);
+    setPhase("reveal");
+    soundRef.current?.playFanfare();
 
-          stageRef.current?.highlightEntry(step.entry.id);
-          soundRef.current?.playTick(step.progress);
-        }, chargeMs + step.atMs);
-
-        drawTimeoutsRef.current.push(timerId);
-      });
-
-      // Act 3: Dramatic micro-pause on the final slot, then WINNER REVEAL!
-      const revealDelayMs = chargeMs + tickerDurationMs + (reducedMotion ? 180 : 380);
-      const revealTimerId = window.setTimeout(() => {
-        const winnerRecord: RaffleWinner = {
-          id: `${chosenWinner.id}-${Date.now()}`,
-          entry: chosenWinner,
-          drawnAt: new Date().toISOString(),
-          round: roundNumber,
-          prize: trimmedPrize,
-          status: "won",
-        };
-
-        setActiveWinner(winnerRecord);
-        setWinners((prev) => [winnerRecord, ...prev]);
-        setPhase("reveal");
-        soundRef.current?.playFanfare();
-
-        // Secondary celebratory confetti wave!
-        const secondWaveId = window.setTimeout(() => {
-          stageRef.current?.launchConfetti(1);
-        }, 900);
-        drawTimeoutsRef.current.push(secondWaveId);
-      }, revealDelayMs);
-
-      drawTimeoutsRef.current.push(revealTimerId);
-    },
-    [
-      phase,
-      excludedIds,
-      allEntries,
-      allowedTypes,
-      clearDrawTimeouts,
-      winners.length,
-      prizeLabel,
-      reducedMotion,
-    ],
-  );
-
-  // Mark current winner as skipped (not present) and draw a replacement immediately
-  const handleRedraw = useCallback(() => {
-    if (!activeWinner) return;
-    const skippedId = activeWinner.id;
-    const skippedEntryId = activeWinner.entry.id;
-    setWinners((prev) =>
-      prev.map((w) => (w.id === skippedId ? { ...w, status: "skipped" } : w)),
-    );
-    handleRunRaffle(skippedEntryId);
-  }, [activeWinner, handleRunRaffle]);
+    // Secondary celebratory confetti wave
+    const secondWaveId = window.setTimeout(() => {
+      stageRef.current?.launchConfetti(1);
+    }, 900);
+    drawTimeoutsRef.current.push(secondWaveId);
+  }, [activeDraw]);
 
   const handleBackToStage = useCallback(() => {
     clearDrawTimeouts();
-    setPhase("idle");
+    setActiveDraw(null);
     setActiveWinner(null);
+    setHypeProgress(0);
+    setPhase("idle");
   }, [clearDrawTimeouts]);
 
   const handleToggleType = (type: TicketTypeKey) => {
@@ -516,18 +467,16 @@ function RaffleEventArena({
   };
 
   const handleToggleStageMode = useCallback(() => {
-    setStageMode((prev) => {
-      const next = !prev;
-      if (typeof document !== "undefined") {
-        if (next && stageWrapperRef.current?.requestFullscreen) {
-          void stageWrapperRef.current.requestFullscreen().catch(() => {});
-        } else if (!next && document.fullscreenElement) {
-          void document.exitFullscreen().catch(() => {});
-        }
+    const next = !stageMode;
+    setStageMode(next);
+    if (typeof document !== "undefined") {
+      if (next && stageWrapperRef.current?.requestFullscreen) {
+        void stageWrapperRef.current.requestFullscreen().catch(() => {});
+      } else if (!next && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
       }
-      return next;
-    });
-  }, []);
+    }
+  }, [stageMode]);
 
   // Sync Stage Mode if user presses Escape to exit native fullscreen
   useEffect(() => {
@@ -592,7 +541,7 @@ function RaffleEventArena({
       .map((w) => {
         const prizePart = w.prize ? ` — ${w.prize}` : "";
         const statusPart = w.status === "skipped" ? " [Skipped]" : "";
-        return `Round #${w.round}${prizePart}: ${w.entry.name} (${w.entry.email}, ${w.entry.type})${statusPart}`;
+        return `Round #${w.round}${prizePart}: ${w.entry.name} (${w.entry.email})${statusPart}`;
       })
       .join("\n");
     try {
@@ -618,13 +567,17 @@ function RaffleEventArena({
     setWinners((prev) => prev.filter((w) => w.id !== winnerId));
   };
 
-  const handleClearWinners = () => {
+  const handleHardReset = useCallback(() => {
+    clearDrawTimeouts();
+    clearStoredWinners(eventId);
     setWinners([]);
-    if (phase === "reveal") {
-      setActiveWinner(null);
-      setPhase("idle");
-    }
-  };
+    setActiveWinner(null);
+    setActiveDraw(null);
+    setHypeProgress(0);
+    setError(null);
+    setPhase("idle");
+    stageRef.current?.clearPile(true);
+  }, [clearDrawTimeouts, eventId]);
 
   const handleConsumeArrivals = useCallback(() => {
     setNewArrivals([]);
@@ -634,13 +587,17 @@ function RaffleEventArena({
   const scannedCount = data?.scannedCount ?? 0;
   const totalTickets = data?.totalTickets ?? 0;
   const confirmedWinnersCount = winners.filter((w) => w.status === "won").length;
+  const pulledWinnersChronological = useMemo(
+    () => [...winners].reverse(),
+    [winners],
+  );
 
   return (
     <div className="px-4 py-8 sm:px-6 space-y-6">
       {/* Header */}
       <PageHeader
         title={`Raffle · ${eventTitle}`}
-        subtitle="Live physics stage streaming checked-in attendees. Hit Run Raffle to hype the crowd and draw a fair random winner."
+        subtitle="Live physics stage streaming checked-in attendees. Hit Run Raffle to spin the slot drum and draw a fair random winner."
       >
         {data?.event.live && (
           <StatusPill color="emerald" dot>
@@ -650,14 +607,24 @@ function RaffleEventArena({
         <Button
           variant="secondary"
           onClick={() => setSoundEnabled((v) => !v)}
-          title={soundEnabled ? "Mute sound effects (M)" : "Enable sound effects (M)"}
-          aria-label={soundEnabled ? "Mute sound effects" : "Enable sound effects"}
+          title={
+            soundEnabled ? "Mute sound effects (M)" : "Enable sound effects (M)"
+          }
+          aria-label={
+            soundEnabled ? "Mute sound effects" : "Enable sound effects"
+          }
           className="inline-flex items-center gap-1.5"
         >
           {soundEnabled ? (
-            <SpeakerWaveIcon className="size-4 shrink-0 text-emerald-400" aria-hidden="true" />
+            <SpeakerWaveIcon
+              className="size-4 shrink-0 text-emerald-400"
+              aria-hidden="true"
+            />
           ) : (
-            <SpeakerXMarkIcon className="size-4 shrink-0 text-zinc-400" aria-hidden="true" />
+            <SpeakerXMarkIcon
+              className="size-4 shrink-0 text-zinc-400"
+              aria-hidden="true"
+            />
           )}
           <span className="hidden sm:inline">
             {soundEnabled ? "Sound on" : "Muted"}
@@ -675,13 +642,29 @@ function RaffleEventArena({
           />
           <span className="hidden sm:inline">Sync</span>
         </Button>
+        {winners.length > 0 && (
+          <Button
+            variant="secondary"
+            danger
+            disabled={phase === "hype"}
+            onClick={handleHardReset}
+            title="Hard reset raffle back to Round #1 and clear pulled winners"
+            className="inline-flex items-center gap-1.5"
+          >
+            <TrashIcon className="size-4 shrink-0" aria-hidden="true" />
+            <span>Reset raffle</span>
+          </Button>
+        )}
         <Button
           variant="secondary"
           onClick={handleToggleStageMode}
           title="Projector fullscreen stage mode (F)"
           className="inline-flex items-center gap-1.5"
         >
-          <ArrowsPointingOutIcon className="size-4 shrink-0" aria-hidden="true" />
+          <ArrowsPointingOutIcon
+            className="size-4 shrink-0"
+            aria-hidden="true"
+          />
           <span>Stage mode</span>
         </Button>
       </PageHeader>
@@ -697,7 +680,7 @@ function RaffleEventArena({
         ref={stageWrapperRef}
         className={
           stageMode
-            ? "fixed inset-0 z-[200] flex flex-col bg-zinc-950"
+            ? "fixed inset-0 z-[200] flex h-dvh w-screen flex-col bg-zinc-950"
             : "relative overflow-hidden rounded-2xl border border-white/10 bg-zinc-950 shadow-2xl"
         }
       >
@@ -705,7 +688,7 @@ function RaffleEventArena({
           className={
             stageMode
               ? "relative flex-1 w-full h-full"
-              : "relative h-[520px] sm:h-[580px] lg:h-[620px] w-full"
+              : "relative h-[64vh] min-h-[560px] max-h-[860px] w-full"
           }
         >
           {/* Physics Canvas */}
@@ -714,125 +697,193 @@ function RaffleEventArena({
             entries={eligibleEntries}
             newArrivals={newArrivals}
             phase={phase}
-            hypeProgress={hypeTicker.progress}
+            hypeProgress={hypeProgress}
+            stageMode={stageMode}
             reducedMotion={reducedMotion}
             onConsumeArrivals={handleConsumeArrivals}
           />
 
-          {/* Top Floating HUD */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
-            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
-              {stageMode && (
-                <div className="rounded-full bg-zinc-900/85 px-3.5 py-1.5 text-sm font-serif font-semibold text-white ring-1 ring-inset ring-white/15 backdrop-blur-md">
-                  {eventTitle}
-                </div>
-              )}
-              <div className="inline-flex items-center gap-2 rounded-full bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md">
-                <span
-                  aria-hidden="true"
-                  className={`size-2 rounded-full ${
-                    liveSyncEnabled ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"
-                  }`}
-                />
-                <span className="tabular-nums font-semibold text-white">
-                  {scannedCount.toLocaleString()}
-                </span>
-                <span className="text-zinc-400">
-                  checked in
-                  {totalTickets > 0 && (
-                    <span className="hidden sm:inline">
-                      {" "}
-                      / {totalTickets.toLocaleString()}
-                    </span>
-                  )}
-                </span>
-              </div>
-
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md">
-                <UserGroupIcon className="size-3.5 text-rose-400" aria-hidden="true" />
-                <span className="tabular-nums font-semibold text-white">
-                  {eligibleEntries.length.toLocaleString()}
-                </span>
-                <span className="text-zinc-400">eligible</span>
-              </div>
-
-              {prizeLabel.trim() && (
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 ring-1 ring-inset ring-amber-400/30 backdrop-blur-md">
-                  <TrophyIcon className="size-3.5 text-amber-400" aria-hidden="true" />
-                  <span>{prizeLabel.trim()}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Playful Physics Controls & Stage Mode Exit */}
-            <div className="pointer-events-auto flex items-center gap-2">
-              {phase === "idle" && eligibleEntries.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      stageRef.current?.dropBurst(8);
-                      soundRef.current?.playPop(0);
-                    }}
-                    className="rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
-                    title="Drop a burst of names from the sky"
-                  >
-                    Rain burst
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      stageRef.current?.shake();
-                      soundRef.current?.playPop(3);
-                    }}
-                    className="rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
-                    title="Toss the pile into the air (S)"
-                  >
-                    Shake pile
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => stageRef.current?.clearPile()}
-                    className="hidden sm:inline-flex rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-400 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
-                    title="Clear current pile and let names refill"
-                  >
-                    Clear
-                  </button>
-                </>
-              )}
-
-              {stageMode && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setSoundEnabled((v) => !v)}
-                    aria-label={soundEnabled ? "Mute sound" : "Unmute sound"}
-                    className="rounded-lg bg-zinc-900/85 p-2 text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10"
-                  >
-                    {soundEnabled ? (
-                      <SpeakerWaveIcon className="size-4 text-emerald-400" aria-hidden="true" />
-                    ) : (
-                      <SpeakerXMarkIcon className="size-4 text-zinc-400" aria-hidden="true" />
+          {/* Top Floating HUD & Pulled Winners Strip */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2.5 p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+                {stageMode && (
+                  <div className="rounded-full bg-zinc-900/85 px-3.5 py-1.5 text-sm font-serif font-semibold text-white ring-1 ring-inset ring-white/15 backdrop-blur-md">
+                    {eventTitle}
+                  </div>
+                )}
+                <div className="inline-flex items-center gap-2 rounded-full bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md">
+                  <span
+                    aria-hidden="true"
+                    className={`size-2 rounded-full ${
+                      liveSyncEnabled
+                        ? "bg-emerald-400 animate-pulse"
+                        : "bg-zinc-500"
+                    }`}
+                  />
+                  <span className="tabular-nums font-semibold text-white">
+                    {scannedCount.toLocaleString()}
+                  </span>
+                  <span className="text-zinc-400">
+                    checked in
+                    {totalTickets > 0 && (
+                      <span className="hidden sm:inline">
+                        {" "}
+                        / {totalTickets.toLocaleString()}
+                      </span>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleToggleStageMode}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10"
-                  >
-                    <ArrowsPointingInIcon className="size-4" aria-hidden="true" />
-                    Exit stage
-                  </button>
-                </>
-              )}
+                  </span>
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md">
+                  <UserGroupIcon
+                    className="size-3.5 text-rose-400"
+                    aria-hidden="true"
+                  />
+                  <span className="tabular-nums font-semibold text-white">
+                    {eligibleEntries.length.toLocaleString()}
+                  </span>
+                  <span className="text-zinc-400">eligible</span>
+                </div>
+
+                {prizeLabel.trim() && (
+                  <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 ring-1 ring-inset ring-amber-400/30 backdrop-blur-md">
+                    <TrophyIcon
+                      className="size-3.5 text-amber-400"
+                      aria-hidden="true"
+                    />
+                    <span>{prizeLabel.trim()}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Playful Physics Controls & Stage Mode Exit */}
+              <div className="pointer-events-auto flex items-center gap-2">
+                {phase === "idle" && eligibleEntries.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stageRef.current?.dropBurst(10);
+                        soundRef.current?.playPop(0);
+                      }}
+                      className="rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
+                      title="Drop a burst of names from the sky"
+                    >
+                      Rain burst
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stageRef.current?.shake();
+                        soundRef.current?.playPop(3);
+                      }}
+                      className="rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
+                      title="Toss the pile into the air (S)"
+                    >
+                      Shake pile
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stageRef.current?.clearPile()}
+                      className="hidden sm:inline-flex rounded-lg bg-zinc-900/85 px-2.5 py-1.5 text-xs font-medium text-zinc-400 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10 hover:text-white transition-colors"
+                      title="Clear current pile and let names refill"
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+
+                {stageMode && (
+                  <>
+                    {winners.length > 0 && phase !== "hype" && (
+                      <button
+                        type="button"
+                        onClick={handleHardReset}
+                        title="Hard reset raffle back to Round #1 and clear pulled winners"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-950/80 px-2.5 py-1.5 text-xs font-medium text-rose-200 ring-1 ring-inset ring-rose-500/35 backdrop-blur-md hover:bg-rose-900/80 hover:text-white transition-colors"
+                      >
+                        <TrashIcon className="size-3.5" aria-hidden="true" />
+                        Reset
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSoundEnabled((v) => !v)}
+                      aria-label={soundEnabled ? "Mute sound" : "Unmute sound"}
+                      className="rounded-lg bg-zinc-900/85 p-2 text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10"
+                    >
+                      {soundEnabled ? (
+                        <SpeakerWaveIcon
+                          className="size-4 text-emerald-400"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <SpeakerXMarkIcon
+                          className="size-4 text-zinc-400"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleStageMode}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900/85 px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-inset ring-white/10 backdrop-blur-md hover:bg-white/10"
+                    >
+                      <ArrowsPointingInIcon
+                        className="size-4"
+                        aria-hidden="true"
+                      />
+                      Exit stage
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
+
+            {/* Pulled Winners Strip (visible on stage in both normal & Stage Mode) */}
+            {pulledWinnersChronological.length > 0 && phase !== "hype" && (
+              <div
+                aria-label="Pulled raffle winners"
+                className="pointer-events-auto flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto scrollbar-thin rounded-2xl bg-zinc-900/80 px-3 py-2 ring-1 ring-inset ring-white/10 backdrop-blur-md"
+              >
+                <span className="inline-flex items-center gap-1.5 pr-1 text-xs font-semibold text-amber-300">
+                  <TrophyIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Pulled ({pulledWinnersChronological.length})</span>
+                </span>
+                {pulledWinnersChronological.map((w) => {
+                  const isCurrent =
+                    phase === "reveal" && activeWinner?.id === w.id;
+                  return (
+                    <span
+                      key={w.id}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ring-inset ${
+                        isCurrent
+                          ? "bg-amber-500/25 text-amber-100 ring-amber-400/50"
+                          : w.status === "skipped"
+                            ? "bg-white/5 text-zinc-400 line-through ring-white/10"
+                            : "bg-white/[0.07] text-zinc-100 ring-white/15"
+                      }`}
+                    >
+                      <span className="tabular-nums text-[11px] text-zinc-400">
+                        #{w.round}
+                      </span>
+                      <span>{w.entry.name}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Live Check-in Arrival Toast */}
           {arrivalBanner && phase === "idle" && (
-            <div className="pointer-events-none absolute top-16 left-1/2 z-30 -translate-x-1/2">
+            <div className="pointer-events-none absolute bottom-20 left-1/2 z-30 -translate-x-1/2">
               <div className="animate-raffle-slot inline-flex items-center gap-2 rounded-full bg-emerald-500/20 px-4 py-1.5 text-xs font-semibold text-emerald-200 ring-1 ring-inset ring-emerald-400/40 backdrop-blur-md shadow-lg">
-                <SparklesIcon className="size-3.5 text-emerald-300" aria-hidden="true" />
+                <SparklesIcon
+                  className="size-3.5 text-emerald-300"
+                  aria-hidden="true"
+                />
                 {arrivalBanner}
               </div>
             </div>
@@ -873,108 +924,47 @@ function RaffleEventArena({
             </div>
           )}
 
-          {!isLoading && allEntries.length > 0 && eligibleEntries.length === 0 && phase === "idle" && (
-            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center px-6 text-center">
-              <div className="max-w-sm rounded-2xl border border-white/10 bg-zinc-900/90 px-6 py-8 backdrop-blur-md shadow-2xl">
-                <p className="font-serif text-lg font-semibold text-white">
-                  Everyone has been drawn!
-                </p>
-                <p className="mt-2 text-sm text-zinc-400">
-                  All matching checked-in attendees have already won or been
-                  filtered out.
-                </p>
-                <div className="mt-5 flex flex-wrap justify-center gap-2">
-                  <Button variant="primary" onClick={handleClearWinners}>
-                    Reset winners pool
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    onClick={() => setExcludePastWinners(false)}
-                  >
-                    Allow repeat winners
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ACT 2: HYPE ROULETTE OVERLAY */}
-          {phase === "hype" && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center px-4"
-            >
-              <div className="relative w-full max-w-2xl">
-                {/* Pulsing outer glow ring */}
-                <div
-                  aria-hidden="true"
-                  className="animate-raffle-ring pointer-events-none absolute -inset-4 rounded-3xl border border-rose-500/40"
-                />
-
-                <div className="relative overflow-hidden rounded-3xl border border-white/15 bg-zinc-950/88 px-6 py-8 sm:px-10 sm:py-10 text-center shadow-[0_0_80px_rgba(244,63,94,0.28)] backdrop-blur-xl">
-                  {/* Top eyebrow */}
-                  <div className="inline-flex items-center gap-2 rounded-full bg-rose-500/15 px-3.5 py-1 text-xs font-semibold text-rose-300 ring-1 ring-inset ring-rose-500/30">
-                    <BoltIcon className="size-3.5 text-rose-400 animate-pulse" aria-hidden="true" />
-                    <span>{hypeTicker.stageLabel}</span>
-                  </div>
-
-                  {/* Kinetic 3-slot drum */}
-                  <div className="mt-6 flex min-h-[156px] sm:min-h-[188px] flex-col items-center justify-center">
-                    {hypeTicker.current ? (
-                      <>
-                        {/* Previous candidate (dimmed top slot) */}
-                        <p className="h-7 truncate max-w-full text-base sm:text-lg font-medium text-zinc-600 blur-[0.4px] transition-opacity">
-                          {hypeTicker.prev?.name ?? ""}
-                        </p>
-
-                        {/* Active candidate spotlight */}
-                        <div
-                          key={hypeTicker.stepIndex}
-                          className="animate-raffle-slot my-2 w-full rounded-2xl bg-white/[0.06] px-5 py-4 ring-1 ring-inset ring-rose-400/40 shadow-[0_0_40px_rgba(244,63,94,0.22)]"
-                        >
-                          <p
-                            className={`font-serif font-semibold tracking-tight text-white truncate ${
-                              stageMode
-                                ? "text-4xl sm:text-6xl"
-                                : "text-3xl sm:text-5xl"
-                            }`}
-                          >
-                            {hypeTicker.current.name}
-                          </p>
-                        </div>
-
-                        {/* Upcoming candidate teaser (dimmed bottom slot) */}
-                        <p className="h-7 truncate max-w-full text-base sm:text-lg font-medium text-zinc-600 blur-[0.4px]">
-                          {hypeTicker.next?.name ?? ""}
-                        </p>
-                      </>
-                    ) : (
-                      <div className="flex flex-col items-center gap-3">
-                        <div className="flex items-center gap-2">
-                          <span className="size-2.5 rounded-full bg-rose-400 animate-bounce [animation-delay:0ms]" />
-                          <span className="size-2.5 rounded-full bg-amber-400 animate-bounce [animation-delay:120ms]" />
-                          <span className="size-2.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:240ms]" />
-                        </div>
-                        <p className="font-serif text-2xl sm:text-3xl font-semibold text-white">
-                          Mixing the crowd…
-                        </p>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Tension build-up bar */}
-                  <div className="mt-6 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full rounded-full bg-linear-to-r from-rose-500 via-amber-400 to-emerald-400 transition-all duration-150"
-                      style={{
-                        width: `${Math.max(8, Math.round(hypeTicker.progress * 100))}%`,
-                      }}
-                    />
+          {!isLoading &&
+            allEntries.length > 0 &&
+            eligibleEntries.length === 0 &&
+            phase === "idle" && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center px-6 text-center">
+                <div className="max-w-sm rounded-2xl border border-white/10 bg-zinc-900/90 px-6 py-8 backdrop-blur-md shadow-2xl">
+                  <p className="font-serif text-lg font-semibold text-white">
+                    Everyone has been drawn!
+                  </p>
+                  <p className="mt-2 text-sm text-zinc-400">
+                    All matching checked-in attendees have already won or been
+                    filtered out.
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    <Button variant="primary" onClick={handleHardReset}>
+                      Reset winners pool
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => setExcludePastWinners(false)}
+                    >
+                      Allow repeat winners
+                    </Button>
                   </div>
                 </div>
               </div>
-            </div>
+            )}
+
+          {/* ACT 2: FULL-STAGE SLOT MACHINE REEL OVERLAY */}
+          {phase === "hype" && activeDraw && (
+            <RaffleSlotMachine
+              key={activeDraw.id}
+              reel={activeDraw.reel}
+              stageMode={stageMode}
+              reducedMotion={reducedMotion}
+              prizeLabel={activeDraw.prize}
+              poolCount={activeDraw.poolCount}
+              onTick={handleSlotTick}
+              onLockIn={handleSlotLockIn}
+              onComplete={handleSlotComplete}
+            />
           )}
 
           {/* ACT 3: WINNER CELEBRATION OVERLAY */}
@@ -982,18 +972,27 @@ function RaffleEventArena({
             <div
               role="dialog"
               aria-label="Raffle winner"
-              className="absolute inset-0 z-30 flex items-center justify-center px-4 py-6"
+              className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center px-4 pt-28 pb-10 sm:px-8"
             >
-              <div className="animate-raffle-winner relative w-full max-w-2xl overflow-hidden rounded-3xl border border-amber-400/35 bg-zinc-950/92 px-6 py-8 sm:px-10 sm:py-11 text-center shadow-[0_0_110px_rgba(244,63,94,0.35)] backdrop-blur-xl">
+              <div
+                className={`pointer-events-auto animate-raffle-winner relative flex w-full flex-col items-center justify-center overflow-hidden rounded-3xl border border-amber-400/35 bg-zinc-950/92 text-center shadow-[0_0_120px_rgba(244,63,94,0.36)] backdrop-blur-xl ${
+                  stageMode
+                    ? "min-h-[56vh] max-w-5xl px-10 py-14 sm:px-16 sm:py-16"
+                    : "min-h-[54%] max-w-3xl px-8 py-10 sm:px-12 sm:py-12"
+                }`}
+              >
                 {/* Ambient golden-rose top glow */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute -top-24 left-1/2 h-48 w-96 -translate-x-1/2 rounded-full bg-linear-to-r from-rose-500/30 via-amber-400/30 to-rose-500/30 blur-3xl"
+                  className="pointer-events-none absolute -top-28 left-1/2 h-56 w-[32rem] -translate-x-1/2 rounded-full bg-linear-to-r from-rose-500/30 via-amber-400/35 to-rose-500/30 blur-3xl"
                 />
 
-                <div className="relative">
-                  <div className="inline-flex items-center gap-2 rounded-full bg-amber-500/15 px-4 py-1.5 text-xs font-semibold text-amber-300 ring-1 ring-inset ring-amber-400/35">
-                    <TrophyIcon className="size-4 text-amber-400" aria-hidden="true" />
+                <div className="relative flex flex-col items-center">
+                  <div className="inline-flex items-center gap-2 rounded-full bg-amber-500/15 px-4 py-1.5 text-xs sm:text-sm font-semibold text-amber-300 ring-1 ring-inset ring-amber-400/35">
+                    <TrophyIcon
+                      className="size-4 text-amber-400"
+                      aria-hidden="true"
+                    />
                     <span>
                       {activeWinner.prize
                         ? `${activeWinner.prize} · Winner`
@@ -1002,57 +1001,36 @@ function RaffleEventArena({
                   </div>
 
                   <h2
-                    className={`mt-5 font-serif font-semibold tracking-tight text-balance text-white ${
+                    className={`mt-6 font-serif font-semibold tracking-tight text-balance text-white ${
                       stageMode
-                        ? "text-5xl sm:text-7xl"
-                        : "text-4xl sm:text-6xl"
+                        ? "text-6xl sm:text-8xl lg:text-9xl"
+                        : "text-4xl sm:text-6xl lg:text-7xl"
                     }`}
                   >
                     {activeWinner.entry.name}
                   </h2>
 
-                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                    <StatusPill
-                      color={TICKET_TYPE_COLORS[activeWinner.entry.type]}
-                      dot
-                    >
-                      {TICKET_TYPE_LABELS[activeWinner.entry.type]}
-                    </StatusPill>
-                  </div>
-
-                  <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
+                  <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
                     <Button
                       variant="primary"
                       onClick={() => handleRunRaffle()}
                       disabled={eligibleEntries.length === 0}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm"
+                      className={`inline-flex items-center gap-2 ${
+                        stageMode ? "px-7 py-3.5 text-base" : "px-5 py-2.5 text-sm"
+                      }`}
                     >
-                      <SparklesIcon className="size-4 shrink-0" aria-hidden="true" />
+                      <SparklesIcon
+                        className="size-4 shrink-0"
+                        aria-hidden="true"
+                      />
                       Draw next winner
                     </Button>
                     <Button
                       variant="secondary"
-                      onClick={handleRedraw}
-                      disabled={eligibleEntries.length === 0}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5"
-                    >
-                      <ArrowPathIcon className="size-4 shrink-0" aria-hidden="true" />
-                      Redraw (not here)
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      onClick={() => {
-                        stageRef.current?.launchConfetti(1);
-                        soundRef.current?.playFanfare();
-                      }}
-                      className="px-3.5 py-2.5"
-                    >
-                      More confetti
-                    </Button>
-                    <Button
-                      variant="ghost"
                       onClick={handleBackToStage}
-                      className="px-3.5 py-2.5"
+                      className={
+                        stageMode ? "px-6 py-3.5 text-base" : "px-4 py-2.5 text-sm"
+                      }
                     >
                       Back to pile
                     </Button>
@@ -1071,7 +1049,10 @@ function RaffleEventArena({
                   onClick={() => handleRunRaffle()}
                   className="inline-flex items-center gap-2.5 rounded-xl bg-rose-600 px-7 py-3 text-base font-semibold text-white shadow-[0_0_36px_rgba(244,63,94,0.45)] hover:bg-rose-500 transition-all active:scale-[0.98]"
                 >
-                  <SparklesIcon className="size-5 shrink-0" aria-hidden="true" />
+                  <SparklesIcon
+                    className="size-5 shrink-0"
+                    aria-hidden="true"
+                  />
                   <span>Run Raffle</span>
                 </Button>
               </div>
@@ -1107,7 +1088,7 @@ function RaffleEventArena({
                 maxLength={80}
                 value={prizeLabel}
                 onChange={(e) => setPrizeLabel(e.target.value)}
-                placeholder="e.g. Signed book, Merch bundle, VIP upgrade"
+                placeholder="e.g. Signed book, Merch bundle, Front-row seats"
               />
             </div>
 
@@ -1194,12 +1175,18 @@ function RaffleEventArena({
                   >
                     {copiedWinners ? (
                       <>
-                        <CheckIcon className="size-4 text-emerald-400" aria-hidden="true" />
+                        <CheckIcon
+                          className="size-4 text-emerald-400"
+                          aria-hidden="true"
+                        />
                         Copied
                       </>
                     ) : (
                       <>
-                        <ClipboardDocumentIcon className="size-4" aria-hidden="true" />
+                        <ClipboardDocumentIcon
+                          className="size-4"
+                          aria-hidden="true"
+                        />
                         Copy list
                       </>
                     )}
@@ -1207,11 +1194,11 @@ function RaffleEventArena({
                   <Button
                     variant="ghost"
                     danger
-                    onClick={handleClearWinners}
+                    onClick={handleHardReset}
                     className="inline-flex items-center gap-1.5 text-xs"
                   >
                     <TrashIcon className="size-4" aria-hidden="true" />
-                    Reset
+                    Reset raffle
                   </Button>
                 </div>
               )}
@@ -1258,7 +1245,6 @@ function RaffleEventArena({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
                         <span>{winner.entry.email}</span>
-                        <span>{TICKET_TYPE_LABELS[winner.entry.type]}</span>
                         <span className="tabular-nums">
                           {formatDrawnTime(winner.drawnAt)}
                         </span>

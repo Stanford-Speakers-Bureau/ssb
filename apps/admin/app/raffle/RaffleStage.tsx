@@ -16,7 +16,7 @@ import type { RaffleEntry, RafflePhase } from "./types";
 export type RaffleStageHandle = {
   shake: () => void;
   dropBurst: (count?: number) => void;
-  clearPile: () => void;
+  clearPile: (refill?: boolean) => void;
   launchConfetti: (waves?: number) => void;
   highlightEntry: (entryId: string) => void;
 };
@@ -26,6 +26,7 @@ type RaffleStageProps = {
   newArrivals: RaffleEntry[];
   phase: RafflePhase;
   hypeProgress: number;
+  stageMode: boolean;
   reducedMotion: boolean;
   onConsumeArrivals?: () => void;
 };
@@ -72,6 +73,7 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       newArrivals,
       phase,
       hypeProgress,
+      stageMode,
       reducedMotion,
       onConsumeArrivals,
     },
@@ -85,26 +87,47 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
     const deckRef = useRef<RaffleEntry[]>([]);
     const phaseRef = useRef<RafflePhase>(phase);
     const hypeProgressRef = useRef<number>(hypeProgress);
+    const stageModeRef = useRef<boolean>(stageMode);
     const reducedMotionRef = useRef<boolean>(reducedMotion);
     const spawnTimerRef = useRef<number>(0);
     const initialFillRemainingRef = useRef<number>(0);
 
-    // Measure text accurately using canvas context
+    const getPillMetrics = (isStage: boolean) => ({
+      h: isStage ? 52 : 42,
+      fontSize: isStage ? 17 : 14,
+      dotOffset: isStage ? 20 : 16,
+      dotRadius: isStage ? 4.4 : 3.8,
+      textOffset: isStage ? 34 : 28,
+      extraPadding: isStage ? 54 : 44,
+    });
+
+    // Measure text accurately using canvas context (uniform across all attendees — never reveals ticket type)
     const measurePillSize = (
       ctx: CanvasRenderingContext2D | null,
       label: string,
-      isVip: boolean,
+      isStage: boolean,
     ): { w: number; h: number } => {
-      const h = 40;
+      const m = getPillMetrics(isStage);
       if (!ctx) {
-        return { w: Math.min(250, Math.max(96, label.length * 9 + 46)), h };
+        const charWidth = isStage ? 10.5 : 8.8;
+        return {
+          w: Math.min(isStage ? 340 : 260, Math.max(100, label.length * charWidth + m.extraPadding)),
+          h: m.h,
+        };
       }
       ctx.save();
-      ctx.font = '600 14px "Inter", system-ui, -apple-system, sans-serif';
+      ctx.font = `600 ${m.fontSize}px "Inter", system-ui, -apple-system, sans-serif`;
       const textWidth = ctx.measureText(label).width;
       ctx.restore();
-      const extra = isVip ? 54 : 42;
-      return { w: Math.ceil(textWidth + extra), h };
+      return { w: Math.ceil(textWidth + m.extraPadding), h: m.h };
+    };
+
+    const getTargetPileCount = (world: RafflePhysicsWorld, poolLen: number): number => {
+      if (poolLen === 0) return 0;
+      const cap = world.getMaxBodies();
+      // Fill 50%+ of the arena cleanly; repeat names gently only if pool is small
+      const maxForPool = Math.max(poolLen, Math.min(cap, poolLen * 6));
+      return Math.min(Math.floor(cap * 0.92), maxForPool);
     };
 
     const spawnEntry = (
@@ -115,7 +138,7 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       if (!world) return;
       const ctx = canvasRef.current?.getContext("2d") ?? null;
       const label = truncateName(entry.name);
-      const { w, h } = measurePillSize(ctx, label, entry.type === "VIP");
+      const { w, h } = measurePillSize(ctx, label, stageModeRef.current);
       world.spawnPill({
         entryId: entry.id,
         label,
@@ -142,7 +165,6 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       const prevIds = new Set(entriesRef.current.map((e) => e.id));
       entriesRef.current = entries;
 
-      // Rebuild shuffled deck whenever eligible pool changes significantly
       const nextIds = new Set(entries.map((e) => e.id));
       const poolChanged =
         prevIds.size !== nextIds.size ||
@@ -150,12 +172,12 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
       if (poolChanged) {
         deckRef.current = shuffleCopy(entries);
-        // Kick off a quick waterfall fill if the pit is currently light
         const world = worldRef.current;
         if (world && entries.length > 0) {
-          const targetFill = Math.min(entries.length, 24);
-          if (world.bodies.length < targetFill) {
-            initialFillRemainingRef.current = targetFill - world.bodies.length;
+          const targetFill = getTargetPileCount(world, entries.length);
+          const activeCount = world.bodies.filter((b) => !b.retiring).length;
+          if (activeCount < targetFill) {
+            initialFillRemainingRef.current = targetFill - activeCount;
           }
         }
         if (world && entries.length === 0) {
@@ -164,18 +186,39 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       }
     }, [entries]);
 
+    // Sync stageMode into physics world & top up the pile to fill 50%+ of fullscreen stage
+    useEffect(() => {
+      stageModeRef.current = stageMode;
+      const world = worldRef.current;
+      if (!world) return;
+      world.setStageMode(stageMode);
+
+      if (phaseRef.current === "idle" && entriesRef.current.length > 0) {
+        const targetFill = getTargetPileCount(world, entriesRef.current.length);
+        const activeCount = world.bodies.filter((b) => !b.retiring).length;
+        if (activeCount < targetFill) {
+          initialFillRemainingRef.current = Math.max(
+            initialFillRemainingRef.current,
+            targetFill - activeCount,
+          );
+        }
+      }
+    }, [stageMode]);
+
     // Drop newly checked-in live attendees right from the sky!
     useEffect(() => {
       if (newArrivals.length === 0) return;
       const world = worldRef.current;
       if (world && phaseRef.current === "idle") {
-        newArrivals.slice(0, 10).forEach((entry, idx) => {
+        const pillH = getPillMetrics(stageModeRef.current).h;
+        const batch = newArrivals.slice(0, 10);
+        batch.forEach((entry, idx) => {
           const spreadX =
-            world.width * (0.2 + ((idx + 0.5) / Math.min(newArrivals.length, 10)) * 0.6);
+            world.width * (0.16 + ((idx + 0.5) / batch.length) * 0.68);
           spawnEntry(entry, {
             isNewArrival: true,
             x: spreadX,
-            y: -36 - idx * 32,
+            y: -pillH - idx * (pillH + 18),
           });
         });
       }
@@ -193,14 +236,18 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       if (phase === "hype") {
         world.clearWinnerHighlight();
         world.mode = reducedMotionRef.current ? "gravity" : "vortex";
-        // Ensure the pit has enough lively pills swirling even if it was just cleared
-        if (world.bodies.length < Math.min(18, entriesRef.current.length)) {
-          const needed = Math.min(18, entriesRef.current.length) - world.bodies.length;
+        const minVortex = Math.min(24, entriesRef.current.length);
+        const activeCount = world.bodies.filter((b) => !b.retiring).length;
+        if (activeCount < minVortex) {
+          const needed = minVortex - activeCount;
           for (let i = 0; i < needed; i++) {
             const next = popNextFromDeck();
             if (next) {
+              const angle = (i / Math.max(1, needed)) * Math.PI * 2;
+              const radius = Math.min(world.width, world.height) * 0.4;
               spawnEntry(next, {
-                y: world.height * (0.25 + Math.random() * 0.5),
+                x: world.width * 0.5 + Math.cos(angle) * radius,
+                y: world.height * 0.5 + Math.sin(angle) * radius,
               });
             }
           }
@@ -217,18 +264,17 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
             Math.max(world.width, world.height),
             640,
           );
-          world.launchConfettiBurst(1.4);
+          world.launchConfettiBurst(1.5);
         }
-        // Scatter & fade the background pile out so the winner card stays clean
         world.retireAllBodies();
       } else {
         world.mode = "gravity";
-        if (prevPhase === "reveal") {
+        if (prevPhase === "reveal" || prevPhase === "hype") {
           world.clearWinnerHighlight();
           if (entriesRef.current.length > 0) {
-            initialFillRemainingRef.current = Math.min(
+            initialFillRemainingRef.current = getTargetPileCount(
+              world,
               entriesRef.current.length,
-              20,
             );
           }
         }
@@ -246,27 +292,32 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
     useImperativeHandle(ref, () => ({
       shake() {
-        worldRef.current?.shakePile(1.15);
+        worldRef.current?.shakePile(1.1);
       },
-      dropBurst(count = 8) {
+      dropBurst(count = 10) {
         const world = worldRef.current;
         if (!world || entriesRef.current.length === 0) return;
+        const pillH = getPillMetrics(stageModeRef.current).h;
         const n = Math.min(count, Math.max(1, entriesRef.current.length));
         for (let i = 0; i < n; i++) {
           const entry = popNextFromDeck();
           if (!entry) break;
           const slotX =
             world.width * (0.12 + ((i + 0.5) / n) * 0.76) +
-            (Math.random() - 0.5) * 32;
+            (Math.random() - 0.5) * 24;
           spawnEntry(entry, {
             x: slotX,
-            y: -40 - i * 26,
+            y: -pillH - i * (pillH + 18),
           });
         }
       },
-      clearPile() {
-        worldRef.current?.clearBodies();
-        initialFillRemainingRef.current = 0;
+      clearPile(refill = false) {
+        const world = worldRef.current;
+        world?.clearBodies();
+        initialFillRemainingRef.current =
+          refill && world && entriesRef.current.length > 0
+            ? getTargetPileCount(world, entriesRef.current.length)
+            : 0;
       },
       launchConfetti(waves = 1) {
         if (!reducedMotionRef.current) {
@@ -287,8 +338,9 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       const rect = container.getBoundingClientRect();
       const world = new RafflePhysicsWorld(
         rect.width || 900,
-        rect.height || 520,
+        rect.height || 560,
       );
+      world.setStageMode(stageModeRef.current);
       worldRef.current = world;
 
       const syncCanvasSize = () => {
@@ -305,10 +357,12 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
       syncCanvasSize();
 
-      // Seed initial waterfall if entries are already loaded
       if (entriesRef.current.length > 0) {
         deckRef.current = shuffleCopy(entriesRef.current);
-        initialFillRemainingRef.current = Math.min(entriesRef.current.length, 24);
+        initialFillRemainingRef.current = getTargetPileCount(
+          world,
+          entriesRef.current.length,
+        );
       }
 
       const resizeObserver = new ResizeObserver(() => {
@@ -371,7 +425,10 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
         }
 
         // 2. Rotating spotlight rays during hype & reveal
-        if ((currentPhase === "hype" || currentPhase === "reveal") && !reducedMotionRef.current) {
+        if (
+          (currentPhase === "hype" || currentPhase === "reveal") &&
+          !reducedMotionRef.current
+        ) {
           ctx.save();
           ctx.translate(w * 0.5, h * 0.48);
           const rayCount = 12;
@@ -409,7 +466,7 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
         // 3. Draw falling & stacked name pills
         const pillDimFactor =
-          currentPhase === "reveal" ? 0.42 : currentPhase === "hype" ? 0.72 : 1;
+          currentPhase === "reveal" ? 0.35 : currentPhase === "hype" ? 0.52 : 1;
 
         for (const body of world.bodies) {
           drawPill(ctx, body, pillDimFactor);
@@ -428,9 +485,13 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
         // 5. Draw celebratory confetti on top
         for (const p of world.confetti) {
-          const fadeOut = p.life > p.maxLife * 0.75
-            ? Math.max(0, 1 - (p.life - p.maxLife * 0.75) / (p.maxLife * 0.25))
-            : 1;
+          const fadeOut =
+            p.life > p.maxLife * 0.75
+              ? Math.max(
+                  0,
+                  1 - (p.life - p.maxLife * 0.75) / (p.maxLife * 0.25),
+                )
+              : 1;
           ctx.save();
           ctx.globalAlpha = fadeOut;
           ctx.translate(p.x, p.y);
@@ -457,6 +518,8 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       ) => {
         const palette = PILL_PALETTES[b.paletteIndex % PILL_PALETTES.length]!;
         const isLit = b.highlight > 0.05 || b.isWinner;
+        const isLargePill = b.h >= 48;
+        const m = getPillMetrics(isLargePill);
 
         ctx.save();
         ctx.translate(b.x, b.y);
@@ -466,9 +529,9 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
 
         const x = -b.w * 0.5;
         const y = -b.h * 0.5;
-        const r = b.h * 0.5;
+        // Rounded badge corners hug the OBB collision box tightly for crisp contact visuals
+        const r = Math.min(15, b.h * 0.36);
 
-        // Glow / shadow
         if (b.isWinner) {
           ctx.shadowColor = "rgba(251, 191, 36, 0.85)";
           ctx.shadowBlur = 24;
@@ -486,7 +549,6 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
         ctx.fillStyle = "#18181b";
         ctx.fill();
 
-        // Reset shadow for crisp inner layers
         ctx.shadowColor = "transparent";
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
@@ -518,27 +580,19 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
         ctx.lineWidth = b.isWinner ? 2.2 : 1.25;
         ctx.stroke();
 
-        // Accent dot or VIP star on the left
-        const dotX = x + 16;
-        if (b.ticketType === "VIP") {
-          ctx.fillStyle = "#fbbf24";
-          ctx.font = '700 12px "Inter", system-ui, sans-serif';
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText("★", dotX, 0.5);
-        } else {
-          ctx.fillStyle = b.isWinner ? "#fbbf24" : palette.dot;
-          ctx.beginPath();
-          ctx.arc(dotX, 0, 3.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        // Uniform accent dot on the left (never reveals attendee ticket type)
+        const dotX = x + m.dotOffset;
+        ctx.fillStyle = b.isWinner ? "#fbbf24" : palette.dot;
+        ctx.beginPath();
+        ctx.arc(dotX, 0, m.dotRadius, 0, Math.PI * 2);
+        ctx.fill();
 
         // Attendee Name text
         ctx.fillStyle = b.isWinner ? "#ffffff" : palette.text;
-        ctx.font = '600 14px "Inter", system-ui, -apple-system, sans-serif';
+        ctx.font = `600 ${m.fontSize}px "Inter", system-ui, -apple-system, sans-serif`;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(b.label, x + 27, 0.5);
+        ctx.fillText(b.label, x + m.textOffset, 0.5);
 
         ctx.restore();
       };
@@ -553,10 +607,10 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
           spawnTimerRef.current += frameDt;
           const isInitialFill = initialFillRemainingRef.current > 0;
           const interval = isInitialFill
-            ? 0.14
+            ? 0.065
             : reducedMotionRef.current
-              ? 1.4
-              : 0.68;
+              ? 1.5
+              : 0.72;
 
           if (spawnTimerRef.current >= interval) {
             spawnTimerRef.current = 0;
