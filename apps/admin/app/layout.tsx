@@ -178,6 +178,13 @@ const navItems: NavItemDef[] = [
     icon: "M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4-.8L3 21l1.8-4.2A8.96 8.96 0 013 12c0-4.418 4.03-8 9-8s9 3.582 9 8z",
   },
   {
+    href: "/raffle",
+    label: "Raffle",
+    group: "events",
+    perm: ["tickets.view", "tickets.scan"],
+    icon: "M12 8v13m0-13V6a2 2 0 112 2h-2zm0 0V5.5A2.5 2.5 0 109.5 8H12zm-7 4h14M5 12a2 2 0 110-4h14a2 2 0 110 4M5 12v7a2 2 0 002 2h10a2 2 0 002-2v-7",
+  },
+  {
     href: "/suggest",
     label: "Suggestions",
     group: "admin",

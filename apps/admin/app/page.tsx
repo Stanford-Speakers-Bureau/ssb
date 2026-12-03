@@ -211,6 +211,15 @@ function EventActions({ e, caps }: { e: UpcomingEvent; caps: Caps }) {
           Check-in
         </Link>
       )}
+      {(caps.ticketsView || caps.scan) && (
+        <Link
+          href={`/raffle/${e.id}`}
+          prefetch={false}
+          className="rounded-lg bg-white/5 px-4 py-2 text-sm font-medium text-white ring-1 ring-inset ring-white/10 transition-colors hover:bg-white/10"
+        >
+          Raffle
+        </Link>
+      )}
       {e.questionsEnabled && caps.questions && (
         <Link
           href="/event-questions"

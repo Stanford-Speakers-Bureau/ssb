@@ -39,6 +39,7 @@ const EVENT_SCOPED_PATHS = [
   "/notify",
   "/audience",
   "/event-questions",
+  "/raffle",
 ];
 
 function isEventScoped(href: string): boolean {
