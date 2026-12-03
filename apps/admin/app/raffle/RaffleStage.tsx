@@ -26,7 +26,6 @@ type RaffleStageProps = {
   newArrivals: RaffleEntry[];
   phase: RafflePhase;
   hypeProgress: number;
-  winnerEntry: RaffleEntry | null;
   reducedMotion: boolean;
   onConsumeArrivals?: () => void;
 };
@@ -73,7 +72,6 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
       newArrivals,
       phase,
       hypeProgress,
-      winnerEntry,
       reducedMotion,
       onConsumeArrivals,
     },
@@ -212,29 +210,31 @@ export const RaffleStage = forwardRef<RaffleStageHandle, RaffleStageProps>(
         }
       } else if (phase === "reveal") {
         world.mode = "celebrate";
-        if (winnerEntry) {
-          // Ensure winner is present in the stage too
-          if (!world.bodies.some((b) => b.entryId === winnerEntry.id)) {
-            spawnEntry(winnerEntry, {
-              x: world.width * 0.5,
-              y: world.height * 0.28,
-              isNewArrival: true,
-            });
-          }
-          world.markWinner(winnerEntry.id);
-        }
         if (!reducedMotionRef.current) {
-          world.radialImpulse(world.width * 0.5, world.height * 0.48, world.width * 0.75, 920);
+          world.radialImpulse(
+            world.width * 0.5,
+            world.height * 0.48,
+            Math.max(world.width, world.height),
+            640,
+          );
           world.launchConfettiBurst(1.4);
         }
+        // Scatter & fade the background pile out so the winner card stays clean
+        world.retireAllBodies();
       } else {
         world.mode = "gravity";
         if (prevPhase === "reveal") {
           world.clearWinnerHighlight();
+          if (entriesRef.current.length > 0) {
+            initialFillRemainingRef.current = Math.min(
+              entriesRef.current.length,
+              20,
+            );
+          }
         }
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [phase, winnerEntry]);
+    }, [phase]);
 
     useEffect(() => {
       hypeProgressRef.current = hypeProgress;

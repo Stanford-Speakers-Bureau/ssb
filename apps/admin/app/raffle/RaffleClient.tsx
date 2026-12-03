@@ -39,7 +39,6 @@ import {
 import {
   buildHypeSequence,
   getEligibleEntries,
-  maskEmail,
   pickRandomEntry,
 } from "./raffle-selection";
 import { RaffleStage, type RaffleStageHandle } from "./RaffleStage";
@@ -185,7 +184,6 @@ function RaffleEventArena({
     () => new Set(ALL_TICKET_TYPES),
   );
   const [excludePastWinners, setExcludePastWinners] = useState(true);
-  const [showFullEmailOnStage, setShowFullEmailOnStage] = useState(false);
   const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [stageMode, setStageMode] = useState(false);
@@ -717,7 +715,6 @@ function RaffleEventArena({
             newArrivals={newArrivals}
             phase={phase}
             hypeProgress={hypeTicker.progress}
-            winnerEntry={activeWinner?.entry ?? null}
             reducedMotion={reducedMotion}
             onConsumeArrivals={handleConsumeArrivals}
           />
@@ -1021,11 +1018,6 @@ function RaffleEventArena({
                     >
                       {TICKET_TYPE_LABELS[activeWinner.entry.type]}
                     </StatusPill>
-                    <span className="rounded-full bg-white/5 px-3 py-1 text-xs font-medium text-zinc-300 ring-1 ring-inset ring-white/10">
-                      {showFullEmailOnStage
-                        ? activeWinner.entry.email
-                        : maskEmail(activeWinner.entry.email)}
-                    </span>
                   </div>
 
                   <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
@@ -1161,22 +1153,6 @@ function RaffleEventArena({
                   checked={excludePastWinners}
                   onChange={setExcludePastWinners}
                   aria-label="Exclude previous winners"
-                />
-              </div>
-
-              <div className="border-t border-white/10 pt-3.5 flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-medium text-zinc-200">
-                    Show full email on stage
-                  </p>
-                  <p className="text-xs text-zinc-400">
-                    Keep masked on projectors; full email always shows in history
-                  </p>
-                </div>
-                <Toggle
-                  checked={showFullEmailOnStage}
-                  onChange={setShowFullEmailOnStage}
-                  aria-label="Show full email on stage"
                 />
               </div>
 

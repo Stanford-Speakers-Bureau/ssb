@@ -153,12 +153,15 @@ type Contact = {
 const GRAVITY = 1120;
 const WALL_PADDING = 10;
 const FLOOR_PADDING = 10;
-const SOLVER_ITERATIONS = 8;
-const RESTITUTION_VELOCITY_THRESHOLD = 72;
-const POSITION_SLOP = 0.4;
-const POSITION_PERCENT = 0.45;
-const MAX_SPEED = 1400;
-const MAX_OMEGA = 10;
+const SUBSTEPS = 2;
+const SOLVER_ITERATIONS = 10;
+const POSITION_ITERATIONS = 3;
+const RESTITUTION_VELOCITY_THRESHOLD = 75;
+const POSITION_SLOP = 0.15;
+const POSITION_PERCENT = 0.65;
+const MAX_SPEED = 1150;
+const MAX_OMEGA = 6;
+const MAX_TILT_ANGLE = 0.62; // ~35.5° so stacked names always stay right-side-up and legible
 
 const CONFETTI_COLORS = [
   "#fb7185", // rose
@@ -317,6 +320,7 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
   ];
 
   let minOverlap = Infinity;
+  let minBiased = Infinity;
   let bestAxis: Vec2 = ax;
   let bestIsB = false;
   let bestIsYAxis = false;
@@ -334,9 +338,10 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
 
     if (overlap <= 0) return;
 
-    // Slight preference for existing face axes to reduce flip jitter
+    // Slight preference for body A axes to reduce flip jitter
     const biased = isB ? overlap * 1.005 : overlap;
-    if (biased < minOverlap) {
+    if (biased < minBiased) {
+      minBiased = biased;
       minOverlap = overlap;
       bestAxis = axis;
       bestIsB = isB;
@@ -370,22 +375,23 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
     -(ref.x * sideAxis.x + ref.y * sideAxis.y) + sideExtent;
 
   const clip1 = clipSegmentToLine(incFace, sideAxis, sideOffsetPos);
-  if (clip1.length < 2) return;
-
-  const clip2 = clipSegmentToLine(
-    [clip1[0]!, clip1[1]!],
-    { x: -sideAxis.x, y: -sideAxis.y },
-    sideOffsetNeg,
-  );
-  if (clip2.length === 0) return;
+  const clip2 =
+    clip1.length >= 2
+      ? clipSegmentToLine(
+          [clip1[0]!, clip1[1]!],
+          { x: -sideAxis.x, y: -sideAxis.y },
+          sideOffsetNeg,
+        )
+      : clip1;
 
   const frontOffset =
     ref.x * refNormal.x + ref.y * refNormal.y + frontExtent;
 
+  let added = 0;
   for (const pt of clip2) {
     const separation = pt.x * refNormal.x + pt.y * refNormal.y - frontOffset;
     if (separation <= 0.5) {
-      const penetration = Math.max(0, -separation);
+      const penetration = Math.max(0.01, -separation);
       out.push({
         bodyA: a,
         bodyB: b,
@@ -395,7 +401,21 @@ function collideObbPair(a: PillBody, b: PillBody, out: Contact[]): void {
         cy: pt.y,
         penetration: Math.min(penetration, minOverlap + 0.5),
       });
+      added++;
     }
+  }
+
+  // Guarantee overlapping boxes are always separated even on grazing edge cases
+  if (added === 0 && minOverlap > 0) {
+    out.push({
+      bodyA: a,
+      bodyB: b,
+      nx,
+      ny,
+      cx: (a.x + b.x) * 0.5,
+      cy: (a.y + b.y) * 0.5,
+      penetration: minOverlap,
+    });
   }
 }
 
@@ -614,11 +634,11 @@ export class RafflePhysicsWorld {
 
   /**
    * Compute a sensible maximum body cap based on stage area so pills always stay
-   * chunky, legible, and stacked to ~65-75% of the canvas height.
+   * chunky, legible, and stacked cleanly without crushing on narrow screens.
    */
   getMaxBodies(): number {
     const area = this.width * this.height;
-    return clamp(Math.floor(area / 8200), 28, 78);
+    return clamp(Math.floor(area / 11000), 16, 62);
   }
 
   spawnPill(opts: {
@@ -710,6 +730,18 @@ export class RafflePhysicsWorld {
     this.bodies = [];
     this.draggedBodyId = null;
     this.dragTarget = null;
+  }
+
+  /**
+   * Gracefully scatter and fade all pills out (used on winner reveal so the
+   * celebration overlay stays crisp with zero cluttered pills behind it).
+   */
+  retireAllBodies(): void {
+    this.draggedBodyId = null;
+    this.dragTarget = null;
+    for (const b of this.bodies) {
+      b.retiring = true;
+    }
   }
 
   /**
@@ -899,109 +931,12 @@ export class RafflePhysicsWorld {
     const safeDt = clamp(dt, 1 / 240, 1 / 30);
     this.time += safeDt;
 
-    const cx = this.width * 0.5;
-    const cy = this.height * 0.5;
-    const orbitRadius = Math.min(this.width, this.height) * 0.34;
-
-    // 1. Apply forces & integrate velocities
-    for (const b of this.bodies) {
-      // Smooth scale-in and highlight decay
-      b.scale += (1 - b.scale) * Math.min(1, safeDt * 12);
-      if (!b.isWinner) {
-        b.highlight = Math.max(0, b.highlight - safeDt * 1.9);
-      }
-
-      if (b.retiring) {
-        b.opacity -= safeDt * 2.4;
-        b.scale = Math.max(0.4, b.scale - safeDt * 0.6);
-        continue;
-      }
-
-      if (this.draggedBodyId === b.bodyId && this.dragTarget) {
-        const dx = this.dragTarget.x - b.x;
-        const dy = this.dragTarget.y - b.y;
-        b.vx = clamp(dx * 16, -MAX_SPEED, MAX_SPEED);
-        b.vy = clamp(dy * 16, -MAX_SPEED, MAX_SPEED);
-        b.omega *= 0.85;
-      } else if (this.mode === "vortex") {
-        // Energetic swirling ring around center stage — leaves center spotlight clear!
-        const dx = b.x - cx;
-        const dy = b.y - cy;
-        const dist = Math.max(12, Math.hypot(dx, dy));
-        const nx = dx / dist;
-        const ny = dy / dist;
-        // Tangential spin + radial spring toward orbitRadius
-        const radialError = orbitRadius - dist;
-        const tangentX = -ny;
-        const tangentY = nx;
-
-        const swirlStrength = 780;
-        const springStrength = 6.5;
-
-        b.vx += (tangentX * swirlStrength + nx * radialError * springStrength) * safeDt;
-        b.vy += (tangentY * swirlStrength + ny * radialError * springStrength) * safeDt;
-        b.vx *= 0.965;
-        b.vy *= 0.965;
-        b.omega += (Math.sin(this.time * 3 + b.bodyId) * 2.2 - b.omega * 0.9) * safeDt;
-      } else {
-        // Standard gravity (active in "gravity" and "celebrate")
-        b.vy += GRAVITY * safeDt;
-        b.vx *= 0.996;
-        b.vy *= 0.998;
-        b.omega *= 0.975;
-      }
-
-      b.vx = clamp(b.vx, -MAX_SPEED, MAX_SPEED);
-      b.vy = clamp(b.vy, -MAX_SPEED, MAX_SPEED);
-      b.omega = clamp(b.omega, -MAX_OMEGA, MAX_OMEGA);
-
-      b.x += b.vx * safeDt;
-      b.y += b.vy * safeDt;
-      b.angle += b.omega * safeDt;
+    const subDt = safeDt / SUBSTEPS;
+    for (let s = 0; s < SUBSTEPS; s++) {
+      this.stepSubstep(subDt);
     }
 
-    // Prune fully faded retired bodies
-    if (this.bodies.some((b) => b.retiring && b.opacity <= 0.02)) {
-      this.bodies = this.bodies.filter((b) => !(b.retiring && b.opacity <= 0.02));
-    }
-
-    // 2. Broadphase + Narrowphase collision detection
-    const contacts: Contact[] = [];
-    const active = this.bodies.filter((b) => !b.retiring);
-
-    for (let i = 0; i < active.length; i++) {
-      const a = active[i]!;
-      collideWithBounds(a, this.width, this.height, contacts);
-      for (let j = i + 1; j < active.length; j++) {
-        collideObbPair(a, active[j]!, contacts);
-      }
-    }
-
-    // 3. Iterative impulse resolution
-    for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
-      for (let i = 0; i < contacts.length; i++) {
-        resolveContactImpulse(contacts[i]!);
-      }
-    }
-
-    // 4. Positional stabilization + gentle resting-stack sleep damping
-    for (let i = 0; i < contacts.length; i++) {
-      resolvePositionalCorrection(contacts[i]!);
-    }
-
-    if (this.mode !== "vortex") {
-      for (const b of active) {
-        if (b.bodyId === this.draggedBodyId) continue;
-        const speedSq = b.vx * b.vx + b.vy * b.vy;
-        if (speedSq < 36 && Math.abs(b.omega) < 0.12) {
-          b.vx *= 0.72;
-          b.vy *= 0.72;
-          b.omega *= 0.65;
-        }
-      }
-    }
-
-    // 5. Update sparks
+    // Update sparks
     for (const s of this.sparks) {
       s.life += safeDt;
       s.vy += 320 * safeDt;
@@ -1014,7 +949,7 @@ export class RafflePhysicsWorld {
       this.sparks = this.sparks.filter((s) => s.life < s.maxLife);
     }
 
-    // 6. Update confetti particles
+    // Update confetti particles
     for (const p of this.confetti) {
       p.life += safeDt;
       p.vy += 390 * safeDt;
@@ -1031,6 +966,146 @@ export class RafflePhysicsWorld {
       this.confetti = this.confetti.filter(
         (p) => p.life < p.maxLife && p.y < this.height + 60,
       );
+    }
+  }
+
+  private stepSubstep(subDt: number): void {
+    const cx = this.width * 0.5;
+    const cy = this.height * 0.5;
+    const orbitRadius = Math.min(this.width, this.height) * 0.34;
+
+    // 1. Apply forces & integrate velocities
+    for (const b of this.bodies) {
+      b.scale += (1 - b.scale) * Math.min(1, subDt * 12);
+      if (!b.isWinner) {
+        b.highlight = Math.max(0, b.highlight - subDt * 1.9);
+      }
+
+      if (b.retiring) {
+        b.opacity -= subDt * 3.2;
+        b.scale = Math.max(0.4, b.scale - subDt * 0.7);
+        b.x += b.vx * subDt;
+        b.y += b.vy * subDt;
+        b.vy += GRAVITY * 0.45 * subDt;
+        continue;
+      }
+
+      if (this.draggedBodyId === b.bodyId && this.dragTarget) {
+        const dx = this.dragTarget.x - b.x;
+        const dy = this.dragTarget.y - b.y;
+        b.vx = clamp(dx * 16, -MAX_SPEED, MAX_SPEED);
+        b.vy = clamp(dy * 16, -MAX_SPEED, MAX_SPEED);
+        b.omega *= 0.85;
+      } else if (this.mode === "vortex") {
+        // Smooth swirling ring around center stage — leaves center spotlight clear!
+        const dx = b.x - cx;
+        const dy = b.y - cy;
+        const dist = Math.max(12, Math.hypot(dx, dy));
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const radialError = orbitRadius - dist;
+        const tangentX = -ny;
+        const tangentY = nx;
+
+        const swirlStrength = 760;
+        const springStrength = 6.5;
+
+        b.vx +=
+          (tangentX * swirlStrength + nx * radialError * springStrength) * subDt;
+        b.vy +=
+          (tangentY * swirlStrength + ny * radialError * springStrength) * subDt;
+        b.vx *= 0.98;
+        b.vy *= 0.98;
+        // Gently level rotation during vortex
+        b.omega += (-b.angle * 3.5 - b.omega * 2.5) * subDt;
+      } else {
+        b.vy += GRAVITY * subDt;
+        b.vx *= 0.998;
+        b.vy *= 0.999;
+        b.omega *= 0.96;
+        // Gentle self-righting torque so names never flip upside down
+        if (Math.abs(b.angle) > MAX_TILT_ANGLE * 0.7) {
+          b.omega -= b.angle * 4.5 * subDt;
+        }
+      }
+
+      b.vx = clamp(b.vx, -MAX_SPEED, MAX_SPEED);
+      b.vy = clamp(b.vy, -MAX_SPEED, MAX_SPEED);
+      b.omega = clamp(b.omega, -MAX_OMEGA, MAX_OMEGA);
+
+      b.x += b.vx * subDt;
+      b.y += b.vy * subDt;
+      b.angle += b.omega * subDt;
+
+      // Hard clamp tilt so every pill stays right-side-up and legible
+      if (b.angle > MAX_TILT_ANGLE) {
+        b.angle = MAX_TILT_ANGLE;
+        if (b.omega > 0) b.omega *= -0.2;
+      } else if (b.angle < -MAX_TILT_ANGLE) {
+        b.angle = -MAX_TILT_ANGLE;
+        if (b.omega < 0) b.omega *= -0.2;
+      }
+    }
+
+    // Prune fully faded retired bodies
+    if (this.bodies.some((b) => b.retiring && b.opacity <= 0.02)) {
+      this.bodies = this.bodies.filter(
+        (b) => !(b.retiring && b.opacity <= 0.02),
+      );
+    }
+
+    // 2. Broadphase + Narrowphase collision detection
+    const contacts: Contact[] = [];
+    const active = this.bodies.filter((b) => !b.retiring);
+
+    for (let i = 0; i < active.length; i++) {
+      const a = active[i]!;
+      collideWithBounds(a, this.width, this.height, contacts);
+      // Skip inter-pill collisions while orbiting in vortex so pills glide smoothly
+      if (this.mode !== "vortex") {
+        for (let j = i + 1; j < active.length; j++) {
+          collideObbPair(a, active[j]!, contacts);
+        }
+      }
+    }
+
+    // 3. Iterative impulse resolution
+    for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
+      for (let i = 0; i < contacts.length; i++) {
+        resolveContactImpulse(contacts[i]!);
+      }
+    }
+
+    // 4. Multi-pass positional stabilization for crisp zero-overlap stacks
+    for (let p = 0; p < POSITION_ITERATIONS; p++) {
+      const posContacts: Contact[] = p === 0 ? contacts : [];
+      if (p > 0) {
+        for (let i = 0; i < active.length; i++) {
+          const a = active[i]!;
+          collideWithBounds(a, this.width, this.height, posContacts);
+          if (this.mode !== "vortex") {
+            for (let j = i + 1; j < active.length; j++) {
+              collideObbPair(a, active[j]!, posContacts);
+            }
+          }
+        }
+      }
+      for (let i = 0; i < posContacts.length; i++) {
+        resolvePositionalCorrection(posContacts[i]!);
+      }
+    }
+
+    // Gentle resting-stack sleep damping
+    if (this.mode !== "vortex") {
+      for (const b of active) {
+        if (b.bodyId === this.draggedBodyId) continue;
+        const speedSq = b.vx * b.vx + b.vy * b.vy;
+        if (speedSq < 42 && Math.abs(b.omega) < 0.14) {
+          b.vx *= 0.68;
+          b.vy *= 0.68;
+          b.omega *= 0.6;
+        }
+      }
     }
   }
 }

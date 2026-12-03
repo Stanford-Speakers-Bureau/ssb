@@ -140,5 +140,32 @@ describe("RafflePhysicsWorld", () => {
     expect(world.confetti.length).toBeGreaterThan(50);
     world.step(1 / 60);
     expect(world.confetti[0]!.life).toBeGreaterThan(0);
+
+    // retireAllBodies smoothly clears every pill out for winner reveal
+    world.retireAllBodies();
+    for (let i = 0; i < 40; i++) {
+      world.step(1 / 60);
+    }
+    expect(world.bodies.length).toBe(0);
+  });
+
+  test("keeps pills right-side-up and legible even after shaking the pile", () => {
+    const world = new RafflePhysicsWorld(600, 480);
+    for (let i = 0; i < 12; i++) {
+      world.spawnPill({
+        entryId: `tilt-${i}`,
+        label: `Guest ${i}`,
+        ticketType: "STANDARD",
+        width: 120,
+        height: 40,
+      });
+    }
+    world.shakePile(1.5);
+    for (let i = 0; i < 120; i++) {
+      world.step(1 / 60);
+      for (const b of world.bodies) {
+        expect(Math.abs(b.angle)).toBeLessThanOrEqual(0.63);
+      }
+    }
   });
 });
