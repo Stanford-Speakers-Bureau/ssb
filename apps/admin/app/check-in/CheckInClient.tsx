@@ -18,6 +18,7 @@ import {
 import ReactECharts from "echarts-for-react";
 import { PageHeader, SegmentedControl, StatusPill } from "@/app/components/ui";
 import { ScanQrButton } from "./ScanQrButton";
+import { DownloadCheckedInButton } from "./DownloadCheckedInButton";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -1633,6 +1634,12 @@ export default function CheckInClient() {
             currentEvent ? currentEvent.name || "Unnamed Event" : undefined
           }
         >
+          {selectedEventId && (
+            <DownloadCheckedInButton
+              eventId={selectedEventId}
+              eventName={currentEvent?.name || "event"}
+            />
+          )}
           <ScanQrButton />
         </PageHeader>
       </div>
