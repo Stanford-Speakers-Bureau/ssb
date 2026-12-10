@@ -31,7 +31,13 @@ bun run u              # Update all dependencies (npm-check-updates)
 bun run cf-typegen     # Generate Cloudflare environment types
 ```
 
-**Note:** This project does not have a test suite configured.
+```bash
+# Tests
+bun run test              # unit tests (bun test)
+bun run test:integration  # integration tests against the local Supabase database
+bun run test:e2e          # Playwright, chromium
+bun run test:all          # all three
+```
 
 ## Project Structure
 
